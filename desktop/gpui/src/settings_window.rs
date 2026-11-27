@@ -17,7 +17,6 @@ use crate::spinner::Spinner;
 use crate::{call, icons, style};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -43,6 +42,7 @@ mod pools;
 mod reviewers;
 mod runners;
 mod small_jobs;
+mod themes;
 
 /// The sections down the sidebar (`SettingsTab`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,10 +229,8 @@ pub(crate) struct SettingsWindow {
     keyboard: keyboard::KeyboardDraft,
     /// The ding's volume (Notifications).
     volume: Entity<SliderState>,
-    /// The Custom accent's picker (Appearance), and whether it was open at
-    /// the last change, to tell it opening.
-    accent_picker: Entity<ColorPickerState>,
-    accent_picker_open: bool,
+    /// The theme editor's sheet, while it is open (`settings_window/themes.rs`).
+    pub(crate) theme_editor: Option<Entity<themes::ThemeEditor>>,
     scroll: ScrollHandle,
     /// The list of sections down the left: up and down move through them
     /// while it has the keyboard, which it has as the window opens and
@@ -419,47 +417,6 @@ impl SettingsWindow {
                 })
                 .ok();
         }));
-        // The Custom accent's picker. Every valid colour, from the palette, the
-        // sliders or the hex field (typed or pasted, with or without the #),
-        // is applied and saved as it comes; anything else changes nothing.
-        let picker_start = style::custom_accent()
-            .unwrap_or_else(|| style::rgba_u32(Rgba::from(style::control_accent(cx))));
-        let accent_picker = cx.new(|cx| {
-            ColorPickerState::new(window, cx).default_value(Hsla::from(rgb(picker_start)))
-        });
-        subs.push(cx.subscribe_in(
-            &accent_picker,
-            window,
-            |this, _, ev: &ColorPickerEvent, window, cx| {
-                if let ColorPickerEvent::Change(Some(colour)) = ev {
-                    this.apply_custom_accent(style::rgba_u32(Rgba::from(*colour)), window, cx);
-                }
-            },
-        ));
-        let hex_input = accent_picker.read(cx).hex_input().clone();
-        subs.push(cx.subscribe_in(
-            &hex_input,
-            window,
-            |this, input, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    let text = input.read(cx).value();
-                    if let Some(colour) = threadbear_core::accent::parse_hex(text.as_str()) {
-                        this.apply_custom_accent(colour, window, cx);
-                    }
-                }
-            },
-        ));
-        // Opening it takes Custom, with the colour kept from before; with
-        // none yet it starts on the colour in use.
-        subs.push(
-            cx.observe_in(&accent_picker, window, |this, picker, window, cx| {
-                let open = picker.read(cx).is_open();
-                if open && !this.accent_picker_open {
-                    this.picker_opened(&picker, window, cx);
-                }
-                this.accent_picker_open = open;
-            }),
-        );
         let mut this = SettingsWindow {
             app,
             client,
@@ -477,8 +434,7 @@ impl SettingsWindow {
             devices: Default::default(),
             keyboard: Default::default(),
             volume,
-            accent_picker,
-            accent_picker_open: false,
+            theme_editor: None,
             scroll: ScrollHandle::new(),
             sidebar_focus: cx.focus_handle(),
             _subs: subs,
@@ -1081,77 +1037,6 @@ impl SettingsWindow {
         sections
     }
 
-    /// A colour for the Custom accent, from the picker or a script: applied
-    /// and saved at once, unless it's what's already showing.
-    pub(crate) fn apply_custom_accent(
-        &mut self,
-        rgb: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if style::accent_choice() == style::Accent::Custom && style::custom_accent() == Some(rgb) {
-            return;
-        }
-        self.app
-            .update(cx, |app, cx| app.set_custom_accent(rgb, window, cx))
-            .ok();
-        cx.notify();
-    }
-
-    /// The picker just opened: if a custom colour is kept, pick Custom again
-    /// at once, and show the kept colour (or the one in use) in the picker.
-    fn picker_opened(
-        &mut self,
-        picker: &Entity<ColorPickerState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let kept = style::custom_accent();
-        let shown = kept.unwrap_or_else(|| style::rgba_u32(Rgba::from(style::control_accent(cx))));
-        picker.update(cx, |p, cx| p.set_value(Hsla::from(rgb(shown)), window, cx));
-        if kept.is_some() && style::accent_choice() != style::Accent::Custom {
-            self.app
-                .update(cx, |app, cx| {
-                    app.set_accent(style::Accent::Custom, window, cx)
-                })
-                .ok();
-        }
-    }
-
-    /// The Custom dot: the kept colour once there is one, a plain ring with a
-    /// plus before. It's the picker's own trigger, so a press opens it.
-    fn custom_dot(&self, on: bool, cx: &App) -> AnyElement {
-        const TIP: &str = "Pick your own accent colour";
-        const FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="black"/></svg>"#;
-        const EMPTY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="10.8"/><path d="M12 7.5v9M7.5 12h9"/></svg>"#;
-        let (data, colour) = match style::custom_accent() {
-            Some(hex) => (FILLED, Hsla::from(rgb(hex))),
-            None => (EMPTY, style::secondary_text(cx)),
-        };
-        let swatch = Icon::default()
-            .data(data)
-            .with_size(px(16.))
-            .text_color(colour);
-        div()
-            .id("settings-accent-custom")
-            .test_support()
-            .a11y_role(Role::Button)
-            .aria_label(TIP)
-            .tip(TIP)
-            .cursor_pointer()
-            .size(px(24.))
-            .rounded_full()
-            .border(px(2.))
-            .border_color(if on {
-                style::primary_opacity(cx, 0.6)
-            } else {
-                gpui_kit::transparent_black()
-            })
-            .p(px(2.))
-            .child(ColorPicker::new(&self.accent_picker).icon(swatch))
-            .into_any_element()
-    }
-
     /// The appearance is this app's own, so it's here while the runner's away
     /// too. Light or dark as pictures, then the accent, spacing, text size
     /// and font (Mike picked these from three directions, 17 Nov). Each
@@ -1159,7 +1044,7 @@ impl SettingsWindow {
     fn appearance_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let app = self.app.clone();
         let current = style::appearance();
-        let pure_black = style::pure_black();
+        let halves = style::theme_halves();
         let looks = h_flex()
             .gap(px(14.))
             .children(style::Appearance::ALL.into_iter().map(|choice| {
@@ -1172,7 +1057,7 @@ impl SettingsWindow {
                 look_tile(
                     choice,
                     choice == current,
-                    pure_black,
+                    halves,
                     tip,
                     cx,
                     move |_, window, cx| {
@@ -1182,42 +1067,6 @@ impl SettingsWindow {
                     },
                 )
             }));
-        let accent_now = style::accent_choice();
-        let accents = h_flex()
-            .gap(px(8.))
-            .items_center()
-            .children(style::Accent::PRESETS.into_iter().map(|choice| {
-                let app = app.clone();
-                accent_dot(choice, choice == accent_now, cx, move |_, window, cx| {
-                    if let Some(app) = app.upgrade() {
-                        app.update(cx, |app, cx| app.set_accent(choice, window, cx));
-                    }
-                })
-            }))
-            .child(self.custom_dot(accent_now == style::Accent::Custom, cx));
-        let pure_black_switch = self.switch(
-            "settings-pure-black",
-            pure_black,
-            "Use a black background whenever Threadbear is dark",
-            cx,
-            |this, on, cx| {
-                this.app
-                    .update(cx, |app, cx| app.set_pure_black(on, cx))
-                    .ok();
-            },
-        );
-        let accent_warning = if style::accent_hard_to_see(cx) {
-            div()
-                .id("settings-accent-warning")
-                .px(px(ROW_INSET))
-                .pb(px(8.))
-                .text_size(px(12.))
-                .text_color(style::needs_you_text(cx))
-                .child("Hard to see on this background")
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
         let compact = style::compact();
         let spacing = segmented(
             [
@@ -1317,7 +1166,7 @@ impl SettingsWindow {
             "settings-appearance-section",
             "Appearance",
             if cfg!(target_os = "macos") {
-                "How Threadbear looks, for Threadbear only. Same as the Mac follows System Settings > Appearance, and the first accent is the Mac's own. Text size is the same as View > Zoom (⌘= and ⌘-). The bear colours are Wayne Sutton's, from his fork."
+                "How Threadbear looks, for Threadbear only. Same as the Mac follows System Settings > Appearance. Text size is the same as View > Zoom (⌘= and ⌘-). The bear colours are Wayne Sutton's, from his fork."
             } else if cfg!(target_os = "windows") {
                 "How Threadbear looks, for Threadbear only. Same as Windows follows Settings > Personalization > Colors. Text size is the same as View > Zoom (Ctrl+= and Ctrl+-). The bear colours are Wayne Sutton's, from his fork."
             } else {
@@ -1331,9 +1180,7 @@ impl SettingsWindow {
                     .pb(px(10.))
                     .child(looks)
                     .into_any_element(),
-                row("Pure black", pure_black_switch, cx),
-                row("Accent", accents, cx),
-                accent_warning,
+                self.themes_gallery(cx),
                 row("Spacing", spacing, cx),
                 row("Text size", text_size, cx),
                 row("Font", font, cx),
@@ -2105,39 +1952,61 @@ fn row_with(label: AnyElement, control: AnyElement, _cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// `background` moved `by` of the way toward the text colour of its look
+/// (white on dark, black on light), for a preview's sidebar and lines.
+fn tile_toward_text(background: u32, dark: bool, by: f32) -> u32 {
+    let toward = if dark { 255. } else { 0. };
+    let channel = |shift: u32| {
+        let c = ((background >> shift) & 0xff) as f32;
+        (c + (toward - c) * by).round().clamp(0., 255.) as u32
+    };
+    channel(16) << 16 | channel(8) << 8 | channel(0)
+}
+
 /// One of Appearance's pictures: a little window in that look, with the
 /// sidebar down its left and two lines of words, and the system's split down
-/// the middle. The picked one has a ring in the accent.
+/// the middle. It shows the selected theme's half for that look (a half
+/// without a colour of its own shows the system's), with a dot in its accent
+/// in the corner. The picked one has a ring in the accent.
 fn look_tile(
     choice: style::Appearance,
     on: bool,
-    pure_black: bool,
+    halves: (style::Half, style::Half),
     tip: &'static str,
     cx: &App,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let ring = style::control_accent(cx);
-    let tint = style::control_accent(cx);
+    let (system_background, system_accent) = (style::system_backgrounds(), style::system_accents());
     let half = |dark: bool| {
-        let (side, main, line) = if dark && pure_black {
-            // Pure black previews black.
-            (rgb(0x000000), rgb(0x000000), rgb(0x3a3a3a))
-        } else if dark {
-            (rgb(0x262626), rgb(0x1c1c1c), rgb(0x4a4a4a))
+        let chosen = if dark { halves.1 } else { halves.0 };
+        let background = chosen.background.unwrap_or(if dark {
+            system_background.1
         } else {
-            (rgb(0xececec), rgb(0xffffff), rgb(0xcfcfcf))
-        };
-        (side, main, line)
+            system_background.0
+        });
+        let accent = chosen.accent.unwrap_or(if dark {
+            system_accent.1
+        } else {
+            system_accent.0
+        });
+        (
+            rgb(tile_toward_text(background, dark, 0.06)),
+            rgb(background),
+            rgb(tile_toward_text(background, dark, 0.22)),
+            rgb(accent),
+        )
     };
     let picture = |dark: bool| {
-        let (side, main, line) = half(dark);
+        let (side, main, line, tint) = half(dark);
         h_flex()
             .size_full()
-            .child(div().w(px(26.)).h_full().bg(side))
+            .child(div().w(relative(0.22)).h_full().bg(side))
             .child(
                 v_flex()
                     .flex_1()
                     .h_full()
+                    .relative()
                     .bg(main)
                     .p(px(7.))
                     .gap(px(5.))
@@ -2148,6 +2017,15 @@ fn look_tile(
                         h_flex()
                             .justify_end()
                             .child(div().h(px(6.)).w(px(20.)).rounded_full().bg(tint)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(5.))
+                            .right(px(5.))
+                            .size(px(8.))
+                            .rounded_full()
+                            .bg(tint),
                     ),
             )
     };
@@ -2163,9 +2041,9 @@ fn look_tile(
                     .top_0()
                     .left_0()
                     .bottom_0()
-                    .w(px(46.))
+                    .w(relative(0.5))
                     .overflow_hidden()
-                    .child(div().w(px(92.)).h_full().child(picture(false))),
+                    .child(div().w(relative(2.)).h_full().child(picture(false))),
             )
             .child(
                 div()
@@ -2173,9 +2051,15 @@ fn look_tile(
                     .top_0()
                     .right_0()
                     .bottom_0()
-                    .w(px(46.))
+                    .w(relative(0.5))
                     .overflow_hidden()
-                    .child(div().ml(px(-46.)).w(px(92.)).h_full().child(picture(true))),
+                    .child(
+                        div()
+                            .ml(relative(-1.))
+                            .w(relative(2.))
+                            .h_full()
+                            .child(picture(true)),
+                    ),
             )
             .into_any_element(),
     };
@@ -2190,12 +2074,14 @@ fn look_tile(
         .aria_label(tip)
         .tip(tip)
         .cursor_pointer()
+        .flex_1()
+        .min_w_0()
         .items_center()
         .gap(px(6.))
         .child(
             div()
-                .w(px(96.))
-                .h(px(64.))
+                .w_full()
+                .h(px(70.))
                 .rounded(px(9.))
                 .border(px(2.))
                 .border_color(if on {
@@ -2221,55 +2107,6 @@ fn look_tile(
                 .text_color(if on { fg } else { faint })
                 .child(choice.title()),
         )
-        .into_any_element()
-}
-
-/// One accent: a dot in its colour, ringed when it's the one picked. The
-/// system's is the Mac's accent where there is one, else the usual blue.
-fn accent_dot(
-    choice: style::Accent,
-    on: bool,
-    cx: &App,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let colour: Hsla = match choice.rgb() {
-        Some(hex) => rgb(hex).into(),
-        None => {
-            // What the system's would be: the Mac's accent, read at launch.
-            let picked = style::accent_choice();
-            if picked == style::Accent::System {
-                style::control_accent(cx)
-            } else {
-                rgb(0x0a84ff).into()
-            }
-        }
-    };
-    let tip: SharedString = match choice {
-        style::Accent::System if cfg!(target_os = "macos") => "Use the Mac's accent colour".into(),
-        style::Accent::System => "Use blue, the usual accent".into(),
-        _ => format!("Use {} as the accent", choice.title()).into(),
-    };
-    div()
-        .id(SharedString::from(format!(
-            "settings-accent-{}",
-            choice.name()
-        )))
-        .test_support()
-        .a11y_role(Role::Button)
-        .aria_label(tip.clone())
-        .tip(tip)
-        .cursor_pointer()
-        .size(px(24.))
-        .rounded_full()
-        .border(px(2.))
-        .border_color(if on {
-            style::primary_opacity(cx, 0.6)
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .p(px(2.))
-        .on_click(click)
-        .child(div().size_full().rounded_full().bg(colour))
         .into_any_element()
 }
 
@@ -2427,13 +2264,27 @@ impl SettingsWindow {
             .app
             .upgrade()
             .and_then(|a| a.read(cx).runner_settings().map(RunnerSettings::decode));
+        let (themes, theme_id) = self
+            .app
+            .upgrade()
+            .map(|a| {
+                let app = a.read(cx);
+                (app.themes(), app.selected_theme_id())
+            })
+            .unwrap_or_default();
+        let theme_name = themes
+            .iter()
+            .find(|t| t.id == theme_id)
+            .map(|t| t.name.clone());
         json!({
             "tab": self.tab.name(),
             "appearance": style::appearance().name(),
-            "accent": style::accent_choice().name(),
-            "accentCustom": style::custom_accent().map(threadbear_core::accent::format_hex),
+            "theme": theme_id,
+            "themeName": theme_name,
+            "themes": themes.iter().map(|t| json!({ "id": t.id, "name": t.name })).collect::<Vec<_>>(),
+            "themeEditor": self.theme_editor.as_ref().map(|e| e.read(cx).dump(cx)),
+            "accentNow": threadbear_core::accent::format_hex(style::rgba_u32(gpui_kit::Rgba::from(style::control_accent(cx)))),
             "accentWarning": style::accent_hard_to_see(cx),
-            "pureBlack": style::pure_black(),
             "windowBackground": threadbear_core::accent::format_hex(style::rgba_u32(gpui_kit::Rgba::from(cx.theme().background))),
             "compact": style::compact(),
             "font": style::font_choice().name(),
@@ -2524,7 +2375,15 @@ pub(crate) use devices::note_drawn;
 
 #[cfg(test)]
 mod tests {
-    use super::Tab;
+    use super::{tile_toward_text, Tab};
+
+    #[test]
+    fn a_previews_sidebar_moves_toward_the_text_colour_of_its_look() {
+        assert_eq!(tile_toward_text(0xffffff, false, 0.0), 0xffffff);
+        assert_eq!(tile_toward_text(0x000000, true, 1.0), 0xffffff);
+        assert_eq!(tile_toward_text(0x000000, true, 0.5), 0x808080);
+        assert_eq!(tile_toward_text(0xfff4f8, false, 1.0), 0x000000);
+    }
 
     #[test]
     fn tabs_go_by_the_swift_apps_names() {

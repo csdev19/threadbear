@@ -2747,7 +2747,7 @@ changed `desktop/` too) is already in the new app, so it isn't listed. In
 a copy with no changes of its own there's nothing
 to see.
 
-### Light and dark, accent, spacing and font
+### Light and dark, themes, spacing and font
 
 Settings (⌘,) > General > Appearance is how Threadbear looks, for Threadbear
 alone. Each change shows straight away and stays picked the next time the
@@ -2756,27 +2756,39 @@ app opens.
 - **Light or dark**: three pictures. Same as the Mac (Same as Windows on
   Windows) follows the system's own setting: System Settings > Appearance,
   or Settings > Personalization > Colors > Choose your mode on Windows.
-- **Pure black**: a switch under the three pictures. With it on, the dark
-  look has a black window and sidebar, and menus a little lighter than
-  black, whenever Threadbear is dark: Dark, or Same as the Mac while the
-  system is dark. The light look is unchanged. Turn it off and the usual
-  dark grey comes back. The dark picture shows black while it is on.
-- **Accent**: the colour of buttons, ticks, the outline of a card that
-  needs you and the tint behind your own messages. The first dot is the
-  Mac's accent (blue elsewhere); the next are bear colours (Fur, Honey,
-  Berry, Rose, Plum, Sky, Moss and Slate), from Wayne Sutton's fork.
-  The last dot, Custom, is a colour of your own: press it, then type or
-  paste a hex colour such as `#E8006A` (the `#` is optional), or use the
-  palette or sliders. Each colour you pick applies at once and is kept.
-  Switch to a bear colour and back and your own colour is still there. A
-  hex that is not a colour changes nothing. Before you pick one, the dot
-  is a plain ring with a plus.
+- **Themes**: a gallery of cards under the pictures. Each card shows the
+  theme's colours; a click on a card applies it at once, and the choice is
+  kept. A theme sets two things for the light look and two for the dark
+  look: the Background and the Accent (the colour of buttons, ticks, the
+  outline of a card that needs you and the tint behind your own messages).
+  Default is built in: the system's own background and accent, and it can't
+  be changed or deleted. Your own themes are kept on this Mac only.
+  - **Create theme** opens the editor, starting from the theme in use. Give
+    it a name, then pick the Background and the Accent for the Light and
+    Dark columns. Each is System (the system's own), one of the bear
+    colours (Fur, Honey, Berry, Rose, Plum, Sky, Moss and Slate, from Wayne
+    Sutton's fork), or a hex colour such as `#E8006A`. A line under each
+    column says how readable it is. If text would be hard to read on the
+    background, the line says so and Save is turned off. An accent that is
+    hard to see against its background only gets a warning, and you can
+    still save. Save keeps the theme and uses it; Cancel closes without
+    saving.
+  - **Edit** changes a theme of yours. **Duplicate** makes an editable copy
+    of any theme, Default included. The ⋯ menu on a card has **Copy theme**,
+    which puts the theme on the clipboard as text you can send to someone,
+    and **Delete**. Deleting the theme in use goes back to Default.
+  - **Import** takes the text a Copy theme gave: paste it in and the theme
+    is added. A name you already have gets " 2" (then " 3"). Text with a
+    colour that is not a hex colour is refused, and the message names the
+    field.
+  - On the update that brought themes, an accent or Pure black you had
+    before becomes a theme called "My theme", already selected, so nothing
+    changes.
+
   Words on a button in the accent are white, unless the accent is light
   enough that white is hard to read (Honey and Fur are), and then they are
   near black. With Increase Contrast on, white is kept for darker accents
-  only. If the accent is hard to see against the window behind it, such as
-  a dark colour on Pure black, a line under the dots says "Hard to see on
-  this background". It does not stop you from using it.
+  only.
 - **Spacing**: Roomy, or Compact for shorter sidebar rows and less room
   around each of your messages, so more fits.
 - **Text size**: Smaller, Normal or Larger, the same as View > Zoom

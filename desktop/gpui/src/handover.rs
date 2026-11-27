@@ -584,7 +584,20 @@ impl Threadbear {
         // app left alone until now (Codex's review, 13 Nov).
         let mut fresh = crate::settings::Settings::load();
         fresh.saved.update_restore = None;
+        // The themes were read at launch from the earlier file: read them
+        // again from this one, so memory, screen and file agree.
+        let (user_themes, skipped, theme_id) = crate::app::launch_themes(&mut fresh.saved);
+        self.keep_saved_theme = fresh.saved.theme.as_deref() != Some(theme_id.as_str());
+        let theme = crate::app::themes_with_default(&user_themes)
+            .into_iter()
+            .find(|t| t.id == theme_id)
+            .unwrap_or_else(threadbear_core::theme::default_theme);
+        self.user_themes = user_themes;
+        self.skipped_themes = skipped;
+        self.theme_id = theme_id;
+        crate::style::set_theme_halves(theme.light, theme.dark, cx);
         self.settings = fresh;
+        self.settings.save();
         self.reload_drafts(cx);
         #[cfg(target_os = "macos")]
         if let Some(ns) = self.main_ns_window(cx) {

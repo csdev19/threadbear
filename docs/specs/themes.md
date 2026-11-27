@@ -74,7 +74,8 @@ per-thread or per-project themes.
 
 - A row "Themes" with **Create theme** and **Import** on its right, then a grid of
   cards, three across. Each card: a light orb and a dark orb (a radial blend of
-  the half's accent into its background, with a sun and a moon badge), the name,
+  the half's accent into its background, drawn as stacked circles since GPUI has
+  no radial gradient, with a sun and a moon badge), the name,
   and "Built in" or "Yours, this Mac".
 - The selected card has a 2px accent outline and outlined orbs. A click applies it
   at once and saves it (`theme: "<id>"`); there is nothing slow to wait on.
@@ -92,9 +93,14 @@ per-thread or per-project themes.
 - A Name field (required, trimmed, unique among the user's themes; "Default" is
   taken), then two columns, Light and Dark. Each has a small preview of the app in
   that half, and rows **Background** and **Accent**.
-- Background opens the vendored ColorPicker with a "System" choice. Accent opens
-  it with quick swatches: System, then the bear colours (Fur, Honey, Berry, Rose,
-  Plum, Sky, Moss, Slate, Wayne Sutton's) and the hex field.
+- Background and Accent each have a **System** chip and a field showing the hex
+  (lowercase, exactly as saved) that opens the vendored ColorPicker (palette,
+  sliders and hex field). Under Accent, a row of the bear colours (Fur, Honey,
+  Berry, Rose, Plum, Sky, Moss, Slate, from Wayne Sutton's fork), each a dot with
+  its name as tooltip. The picker's popover can't host a System choice or named
+  swatches, so they sit beside it rather than inside (built 27 Nov 2026). A
+  colour the user doesn't touch is saved exactly as it was: the picker's own
+  rounding (`#fff4f8` comes back as `#fef3f7`) is never taken as a change.
 - Under each column, one line on contrast: the accent against its background
   ("Pink on black: 4.64:1, easy to see", or "Hard to see on this background"
   under 3:1, which does not block), and text: a light half whose background
@@ -108,7 +114,8 @@ per-thread or per-project themes.
 - **Import** opens a small sheet with a text box, filled from the clipboard when
   the clipboard holds a theme. Import is on only for valid JSON in the format
   above; any field that is not a hex colour or null is refused with the field
-  named. A name already taken gets " 2" (then " 3").
+  named. A name already taken gets " 2" (then " 3"). A theme whose text would be
+  hard to read in either half is refused, naming the half.
 
 ### Settings file and the update
 

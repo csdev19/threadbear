@@ -57,52 +57,78 @@ Feature: Settings
     When I press "Take Codex off the list" in Settings
     Then Settings lists the reviewers "claude"
 
-  # Appearance's accent and spacing (Mike picked them, 17 Nov). The Swift app
-  # is frozen, so it never gets them (AGENTS.md).
+  # Appearance's spacing (Mike picked it, 17 Nov). The Swift app is frozen, so
+  # it never gets it (AGENTS.md).
   @settings.general @swift-pending
-  Scenario: Picking an accent and Compact spacing changes how Threadbear looks
+  Scenario: Compact spacing changes how Threadbear looks
     When I open Settings
-    Then Settings says the accent is "system"
-    When I press "Use Plum as the accent" in Settings
-    Then Settings says the accent is "plum"
-    When I press "Rows and turns closer together" in Settings
+    And I press "Rows and turns closer together" in Settings
     Then Settings says the spacing is compact
 
-  # The custom accent and Pure black (docs/specs/custom-theme.md). The hex goes
-  # in the way the picker's field takes it; the Swift app never gets either.
+  # Themes replace the accent dots and Pure black (docs/specs/themes.md). The
+  # Swift app is frozen, so it never gets them.
   @settings.general @swift-pending
-  Scenario: A custom accent paints the app, comes back after a preset, and survives a relaunch
+  Scenario: An accent and Pure black from before themes become My theme, selected
+    Given the settings were saved before themes, with a custom accent and Pure black
     When I open Settings
-    And I enter "#E8006A" as the custom accent in Settings
-    Then Settings says the accent is "custom"
-    And Settings says the custom accent is "#e8006a"
-    When I press "Use Plum as the accent" in Settings
-    Then Settings says the accent is "plum"
-    When I press "Pick your own accent colour" in Settings
-    Then Settings says the accent is "custom"
-    And Settings says the custom accent is "#e8006a"
-    When the app is quit and opened again
-    And I open Settings
-    Then Settings says the accent is "custom"
-    And Settings says the custom accent is "#e8006a"
+    Then Settings shows the theme "My theme" selected
+    When I press "Always dark, whatever the system is set to" in Settings
+    Then the window background is "#000000"
+    And the accent in use is "#e8006a"
 
   @settings.general @swift-pending
-  Scenario: A hex that is not a colour changes nothing
-    When I open Settings
-    And I enter "#E8006A" as the custom accent in Settings
-    And I enter "#zzz" as the custom accent in Settings
-    Then Settings says the accent is "custom"
-    And Settings says the custom accent is "#e8006a"
-
-  @settings.general @swift-pending
-  Scenario: Pure black makes the dark look black, and off puts the grey back
+  Scenario: Default gives the system look back, and My theme comes back and survives a relaunch
+    Given the settings were saved before themes, with a custom accent and Pure black
     When I open Settings
     And I press "Always dark, whatever the system is set to" in Settings
-    Then Settings says Pure black is off
+    And I press "Use Default" in Settings
+    Then Settings shows the theme "Default" selected
     And the window background is not "#000000"
-    When I press "Use a black background whenever Threadbear is dark" in Settings
-    Then Settings says Pure black is on
+    When I press "Use My theme" in Settings
+    Then Settings shows the theme "My theme" selected
     And the window background is "#000000"
-    When I press "Use a black background whenever Threadbear is dark" in Settings
-    Then Settings says Pure black is off
-    And the window background is not "#000000"
+    When the app is quit and opened again
+    And I open Settings
+    Then Settings shows the theme "My theme" selected
+
+  @settings.general @swift-pending
+  Scenario: The editor refuses text that would be hard to read, and only warns about an accent
+    When I open Settings
+    And I press "Make a new theme, starting from the one in use" in Settings
+    And I set "light.background" to "#202020" in the theme editor
+    Then the theme editor cannot save
+    And the theme editor says the problem is "hard to read"
+    When I set "light.background" to "#ffffff" in the theme editor
+    And I set "light.accent" to "#f5f5f5" in the theme editor
+    Then the theme editor can save
+    And the theme editor's light line says "hard to see"
+
+  @settings.general @swift-pending
+  Scenario: Deleting the theme in use goes back to Default
+    When I open Settings
+    And I press "Make a new theme, starting from the one in use" in Settings
+    And I set "name" to "Scratch" in the theme editor
+    And I press "Save this theme and use it" in Settings
+    Then Settings shows the theme "Scratch" selected
+    When I delete the selected theme in Settings
+    Then Settings shows the theme "Default" selected
+    And Settings lists the themes "Default"
+
+  @settings.general @swift-pending
+  Scenario: A copied theme can be imported, a taken name gets a 2, and a bad colour is refused
+    When I open Settings
+    And I import this theme in Settings
+      """
+      {"threadbearTheme":1,"name":"cs-dev","light":{"background":"#fff4f8","accent":"#e8006a"},"dark":{"background":"#000000","accent":"#e8006a"}}
+      """
+    And I import this theme in Settings
+      """
+      {"threadbearTheme":1,"name":"cs-dev","light":{"background":"#fff4f8","accent":"#e8006a"},"dark":{"background":"#000000","accent":"#e8006a"}}
+      """
+    Then Settings lists the themes "Default, cs-dev, cs-dev 2"
+    When I import this theme in Settings
+      """
+      {"threadbearTheme":1,"name":"bad","light":{"background":null,"accent":"pink"},"dark":{"background":null,"accent":null}}
+      """
+    Then Settings refused the theme, saying "light.accent is not a hex colour"
+    And Settings lists the themes "Default, cs-dev, cs-dev 2"

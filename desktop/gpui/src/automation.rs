@@ -903,14 +903,49 @@ fn step(
         | "open-archived" | "error" | "mouse-button" | "copy-thread-id" | "menus" | "menu-item"
         | "app-menu" | "data-dir" | "share" | "signin" | "edit-message" | "message-words"
         | "refusal" | "appearance" | "resize" => shell_step(app, cmd, window, cx),
-        // Appearance's Custom accent from a script: the same colour the
-        // picker's hex field takes, `#rrggbb` or `rrggbb`. Anything else
-        // changes nothing, as in the field.
-        "accent-hex" => {
-            if let Some(colour) = threadbear_core::accent::parse_hex(text(cmd, "hex")) {
-                app.update(cx, |t, cx| t.set_custom_accent(colour, window, cx));
-            }
+        // Themes from a script (the Appearance gallery's actions).
+        "theme-select" => {
+            let id = text(cmd, "id").to_string();
+            app.update(cx, |t, cx| t.select_theme(&id, window, cx));
             Ok(json!("ok"))
+        }
+        // One field of the open theme editor: name, light.background,
+        // light.accent, dark.background or dark.accent; "" is System.
+        "theme-editor-set" => {
+            let editor = app
+                .read(cx)
+                .settings_window
+                .as_ref()
+                .and_then(|(_, view)| view.read(cx).theme_editor.clone())
+                .ok_or("no theme editor is open")?;
+            let (field, value) = (
+                text(cmd, "field").to_string(),
+                text(cmd, "value").to_string(),
+            );
+            editor.update(cx, |e, cx| e.set_field(&field, &value, window, cx))?;
+            Ok(json!("ok"))
+        }
+        "theme-delete" => {
+            let id = text(cmd, "id").to_string();
+            app.update(cx, |t, cx| t.delete_theme(&id, window, cx));
+            Ok(json!("ok"))
+        }
+        // A copied theme comes in as a new one, selected; a refusal says why.
+        "theme-import" => {
+            let theme_text = text(cmd, "text").to_string();
+            let theme = app
+                .update(cx, |t, cx| t.import_theme(&theme_text, window, cx))
+                .map_err(|e| e.to_string())?;
+            Ok(json!(format!("ok {}", theme.id)))
+        }
+        // Share JSON with an optional existing id: no id makes a new theme,
+        // an id replaces that one.
+        "theme-save" => {
+            let mut theme = threadbear_core::theme::parse_share_json(text(cmd, "text"))
+                .map_err(|e| e.to_string())?;
+            theme.id = text(cmd, "id").to_string();
+            let id = app.update(cx, |t, cx| t.save_theme(theme, window, cx));
+            Ok(json!(format!("ok {id}")))
         }
         "search" => {
             let words = text(cmd, "text").to_string();

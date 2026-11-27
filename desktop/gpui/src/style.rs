@@ -68,154 +68,7 @@ impl Appearance {
     }
 }
 
-/// Settings > General > Appearance's accent: the system's, or one of the bear
-/// colours from Wayne Sutton's fork (waynesutton/threadbear d088877f, "Bear
-/// Colour"), brought in when Mike picked "the look plus accent, density, text
-/// size and font" for Appearance (17 Nov). Buttons, ticks, the outline of a
-/// card that needs you and the tint behind your own messages take it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Accent {
-    System,
-    Fur,
-    Honey,
-    Berry,
-    Rose,
-    Plum,
-    Sky,
-    Moss,
-    Slate,
-    /// The colour the user typed in (`custom_accent`), kept on its own so a
-    /// preset and back brings it again.
-    Custom,
-}
-
-static ACCENT: AtomicU32 = AtomicU32::new(0);
-
-/// 0xrrggbb of the Custom accent, or this when none has been picked yet.
-const NO_CUSTOM: u32 = u32::MAX;
-static CUSTOM_ACCENT: AtomicU32 = AtomicU32::new(NO_CUSTOM);
-
-impl Accent {
-    pub const ALL: [Accent; 10] = [
-        Accent::System,
-        Accent::Fur,
-        Accent::Honey,
-        Accent::Berry,
-        Accent::Rose,
-        Accent::Plum,
-        Accent::Sky,
-        Accent::Moss,
-        Accent::Slate,
-        Accent::Custom,
-    ];
-
-    /// The dots with a colour of their own; Custom has a picker instead.
-    pub const PRESETS: [Accent; 9] = [
-        Accent::System,
-        Accent::Fur,
-        Accent::Honey,
-        Accent::Berry,
-        Accent::Rose,
-        Accent::Plum,
-        Accent::Sky,
-        Accent::Moss,
-        Accent::Slate,
-    ];
-
-    /// What the settings file keeps.
-    pub fn name(self) -> &'static str {
-        match self {
-            Accent::System => "system",
-            Accent::Fur => "fur",
-            Accent::Honey => "honey",
-            Accent::Berry => "berry",
-            Accent::Rose => "rose",
-            Accent::Plum => "plum",
-            Accent::Sky => "sky",
-            Accent::Moss => "moss",
-            Accent::Slate => "slate",
-            Accent::Custom => "custom",
-        }
-    }
-
-    pub fn from_name(name: &str) -> Accent {
-        Accent::ALL
-            .into_iter()
-            .find(|a| a.name() == name)
-            .unwrap_or(Accent::System)
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Accent::System if cfg!(target_os = "macos") => "The Mac's accent",
-            Accent::System => "Blue",
-            Accent::Fur => "Fur",
-            Accent::Honey => "Honey",
-            Accent::Berry => "Berry",
-            Accent::Rose => "Rose",
-            Accent::Plum => "Plum",
-            Accent::Sky => "Sky",
-            Accent::Moss => "Moss",
-            Accent::Slate => "Slate",
-            Accent::Custom => "Custom",
-        }
-    }
-
-    /// The colour, or None for the system's (the Mac's accent, blue elsewhere).
-    /// Custom with no colour picked yet is the system's too.
-    pub fn rgb(self) -> Option<u32> {
-        match self {
-            Accent::System => None,
-            Accent::Custom => custom_accent(),
-            Accent::Fur => Some(0xd69454),
-            Accent::Honey => Some(0xe0a33a),
-            Accent::Berry => Some(0xc2414b),
-            Accent::Rose => Some(0xd9668c),
-            Accent::Plum => Some(0x8a5cc2),
-            Accent::Sky => Some(0x3e8ed0),
-            Accent::Moss => Some(0x5e9b4f),
-            Accent::Slate => Some(0x6b7280),
-        }
-    }
-}
-
-/// The Custom accent's colour, once one has been picked (0xrrggbb).
-pub fn custom_accent() -> Option<u32> {
-    Some(CUSTOM_ACCENT.load(Ordering::Relaxed)).filter(|c| *c != NO_CUSTOM)
-}
-
-/// Remembers the Custom colour without choosing it: launch reads the saved one
-/// before the accent itself is put on the windows.
-pub fn remember_custom_accent(rgb: Option<u32>) {
-    CUSTOM_ACCENT.store(
-        rgb.map_or(NO_CUSTOM, |c| c & 0x00ff_ffff),
-        Ordering::Relaxed,
-    );
-}
-
-/// Picks Custom in this colour and puts it on every window.
-pub fn set_custom_accent(rgb: u32, cx: &mut App) {
-    remember_custom_accent(Some(rgb));
-    set_accent_choice(Accent::Custom, cx);
-}
-
-pub fn accent_choice() -> Accent {
-    Accent::ALL
-        .get(ACCENT.load(Ordering::Relaxed) as usize)
-        .copied()
-        .unwrap_or(Accent::System)
-}
-
-/// Puts the accent on every window. The theme's kit colours follow too
-/// (`refresh_system_accent`), so buttons and focus rings change with it.
-pub fn set_accent_choice(accent: Accent, cx: &mut App) {
-    ACCENT.store(
-        Accent::ALL.iter().position(|a| *a == accent).unwrap_or(0) as u32,
-        Ordering::Relaxed,
-    );
-    refresh_system_accent(cx);
-    bump_look();
-}
+pub use threadbear_core::theme::Half;
 
 /// Settings > General > Appearance's Spacing: Compact tightens the sidebar's
 /// rows and the room around each of your messages, for those who want more
@@ -456,26 +309,22 @@ pub(crate) fn install_window_colours(cx: &mut App) {
     refresh_system_clock();
 }
 
-/// Settings > General > Appearance's Pure black: the dark look's window and
-/// sidebar #000000 and its popovers #111111 (t3code's dark theme), whenever
-/// dark shows, Dark or the system's at night. Light is as it was.
-static PURE_BLACK: AtomicBool = AtomicBool::new(false);
+/// The active theme's light and dark halves (`set_theme_halves`). A half
+/// left empty is the system's own value.
+static THEME_HALVES: std::sync::Mutex<(Half, Half)> = std::sync::Mutex::new((
+    Half {
+        background: None,
+        accent: None,
+    },
+    Half {
+        background: None,
+        accent: None,
+    },
+));
 
-pub fn pure_black() -> bool {
-    PURE_BLACK.load(Ordering::Relaxed)
-}
-
-/// The dark theme's background, sidebar and popover colours. Off puts back
-/// what `window_backgrounds` gives, as before it was ever on.
-fn dark_window_colours(pure_black: bool, system_dark: Rgba) -> (Rgba, Rgba) {
-    if pure_black {
-        (
-            srgb_rgba(0., 0., 0.),
-            srgb_rgba(17. / 255., 17. / 255., 17. / 255.),
-        )
-    } else {
-        (system_dark, lift(system_dark, 0.06))
-    }
+/// The active theme's halves, light then dark.
+pub fn theme_halves() -> (Half, Half) {
+    *THEME_HALVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn lift(c: Rgba, by: f32) -> Rgba {
@@ -499,16 +348,16 @@ fn hex_colour(c: Rgba) -> SharedString {
 
 /// Writes the window colours into the kit's light and dark theme configs. The
 /// next `Theme::change` (the system's, the automation's `appearance`, or
-/// `set_pure_black`) loads them.
+/// `set_theme_halves`) loads them.
 fn write_window_colours(cx: &mut App) {
     use gpui_kit::component::Theme;
     use std::rc::Rc;
-    let (light, system_dark) = window_backgrounds();
-    let (dark, dark_popover) = dark_window_colours(pure_black(), system_dark);
+    let (light_half, dark_half) = theme_halves();
+    let colours = window_colours(light_half, dark_half, window_backgrounds());
     let theme = Theme::global_mut(cx);
     for (config, background, popover) in [
-        (&mut theme.light_theme, light, light),
-        (&mut theme.dark_theme, dark, dark_popover),
+        (&mut theme.light_theme, colours.light, colours.light_popover),
+        (&mut theme.dark_theme, colours.dark, colours.dark_popover),
     ] {
         let mut changed = (**config).clone();
         changed.colors.background = Some(hex_colour(background));
@@ -518,14 +367,57 @@ fn write_window_colours(cx: &mut App) {
     }
 }
 
-/// Turns Pure black on or off, live: the theme in use is loaded again, so the
-/// window and sidebar change at once, and the accent's warning is judged
-/// against the new background.
-pub fn set_pure_black(on: bool, cx: &mut App) {
-    if PURE_BLACK.swap(on, Ordering::Relaxed) == on {
-        return;
+/// The window colours of a theme: each half's background, or the system's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowColours {
+    light: Rgba,
+    light_popover: Rgba,
+    dark: Rgba,
+    dark_popover: Rgba,
+}
+
+/// Popovers are the background itself in light and the background lifted a
+/// little in dark (macOS's own menus on dark).
+fn window_colours(light: Half, dark: Half, system: (Rgba, Rgba)) -> WindowColours {
+    let light_bg = light.background.map_or(system.0, rgb);
+    let dark_bg = dark.background.map_or(system.1, rgb);
+    WindowColours {
+        light: light_bg,
+        light_popover: light_bg,
+        dark: dark_bg,
+        dark_popover: lift(dark_bg, 0.06),
     }
+}
+
+/// The system's window background in the light and dark looks (0xrrggbb): what
+/// a theme half without a background of its own shows.
+pub fn system_backgrounds() -> (u32, u32) {
+    let (light, dark) = window_backgrounds();
+    (rgba_u32(light), rgba_u32(dark))
+}
+
+/// The accent the system gives each look (0xrrggbb): the Mac's own where it can
+/// be read, the kit's blue elsewhere.
+pub fn system_accents() -> (u32, u32) {
+    #[cfg(target_os = "macos")]
+    {
+        (
+            system_control_accent(false).map_or(0x007aff, rgba_u32),
+            system_control_accent(true).map_or(0x0a84ff, rgba_u32),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    (0x007aff, 0x0a84ff)
+}
+
+/// Puts a theme's two halves on every window, live: the colours are written,
+/// the theme in use is loaded again so the window and sidebar change at once,
+/// and the accent's warning is judged against the new background. Works
+/// before any window exists, as at launch.
+pub fn set_theme_halves(light: Half, dark: Half, cx: &mut App) {
+    *THEME_HALVES.lock().unwrap_or_else(|e| e.into_inner()) = (light, dark);
     write_window_colours(cx);
+    refresh_system_accent(cx);
     let mode = gpui_kit::component::Theme::global(cx).mode;
     gpui_kit::component::Theme::change(mode, None, cx);
     bump_look();
@@ -800,21 +692,42 @@ impl Global for SystemAccent {}
 struct KitAccent([[Option<SharedString>; 5]; 2]);
 impl Global for KitAccent {}
 
+/// The accent of each look: the theme half's own, else the system's (the Mac's
+/// accent), else the kit's blue for a half left without one while the other
+/// has one. None when neither half chose one and there is no system accent:
+/// the kit keeps its own blue.
+fn resolve_accents(
+    light: Option<u32>,
+    dark: Option<u32>,
+    system: Option<(Rgba, Rgba)>,
+) -> Option<(Rgba, Rgba)> {
+    if light.is_none() && dark.is_none() && system.is_none() {
+        return None;
+    }
+    Some((
+        light
+            .map(rgb)
+            .or(system.map(|s| s.0))
+            .unwrap_or_else(|| rgb(0x007aff)),
+        dark.map(rgb)
+            .or(system.map(|s| s.1))
+            .unwrap_or_else(|| rgb(0x0a84ff)),
+    ))
+}
+
 /// System Settings can change the accent while this app is behind it. Read
 /// it at launch and on return, once for both appearances, rather than ask
-/// AppKit for every button in every frame. An accent picked in Settings
+/// AppKit for every button in every frame. The theme's own accent for a look
 /// stands in for it, on every system.
 pub(crate) fn refresh_system_accent(cx: &mut App) {
     use gpui_kit::component::Theme;
     use std::rc::Rc;
-    let chosen = accent_choice().rgb().map(|hex| {
-        let c = rgb(hex);
-        (c, c)
-    });
+    let (light_half, dark_half) = theme_halves();
     #[cfg(target_os = "macos")]
     let system = system_control_accent(false).zip(system_control_accent(true));
     #[cfg(not(target_os = "macos"))]
     let system: Option<(Rgba, Rgba)> = None;
+    let resolved = resolve_accents(light_half.accent, dark_half.accent, system);
     if !cx.has_global::<KitAccent>() {
         let theme = Theme::global(cx);
         let saved = [&theme.light_theme, &theme.dark_theme].map(|t| {
@@ -829,7 +742,7 @@ pub(crate) fn refresh_system_accent(cx: &mut App) {
         });
         cx.set_global(KitAccent(saved));
     }
-    let Some((light, dark)) = chosen.or(system) else {
+    let Some((light, dark)) = resolved else {
         // Back to no accent of our own: the kit's blue again.
         if cx.has_global::<SystemAccent>() {
             cx.remove_global::<SystemAccent>();
@@ -1089,10 +1002,13 @@ pub fn answer_box_fill(cx: &App) -> Hsla {
     pick(cx, white(0.05), black(0.03))
 }
 
-/// The system's accent (NSColor.controlAccentColor): the outline of a box
-/// that needs Mike, ticks and the agent's own pick.
+/// The accent of the theme half showing now: a theme's own colour, else
+/// the system's blue. The outline of a box that needs Mike, ticks and the
+/// agent's own pick.
 pub fn accent(cx: &App) -> Hsla {
-    if let Some(hex) = accent_choice().rgb() {
+    let (light, dark) = theme_halves();
+    let half = if cx.theme().is_dark() { dark } else { light };
+    if let Some(hex) = half.accent {
         return rgb_hsla(hex);
     }
     pick(cx, rgb_hsla(0x0a84ff), rgb_hsla(0x007aff))
@@ -1589,42 +1505,62 @@ mod font_tests {
 }
 
 #[cfg(test)]
-mod custom_theme_tests {
-    use super::{dark_window_colours, hex_colour, lift, remember_custom_accent, srgb_rgba, Accent};
+mod theme_tests {
+    use super::{hex_colour, lift, resolve_accents, srgb_rgba, window_colours, Half};
 
-    #[test]
-    fn custom_is_a_name_of_its_own_and_unknown_ones_stay_the_systems() {
-        assert_eq!(Accent::from_name("custom"), Accent::Custom);
-        assert_eq!(Accent::Custom.name(), "custom");
-        assert_eq!(Accent::Custom.title(), "Custom");
-        assert_eq!(Accent::from_name("newer-build"), Accent::System);
-        for accent in Accent::ALL {
-            assert_eq!(Accent::from_name(accent.name()), accent);
-        }
-        assert!(!Accent::PRESETS.contains(&Accent::Custom));
-        assert_eq!(Accent::PRESETS.len() + 1, Accent::ALL.len());
+    fn system() -> (super::Rgba, crate::style::Rgba) {
+        (
+            srgb_rgba(1., 1., 1.),
+            srgb_rgba(30. / 255., 30. / 255., 30. / 255.),
+        )
     }
 
     #[test]
-    fn custom_has_a_colour_only_once_one_is_picked_and_keeps_it() {
-        remember_custom_accent(None);
-        assert_eq!(Accent::Custom.rgb(), None);
-        remember_custom_accent(Some(0xe8006a));
-        assert_eq!(Accent::Custom.rgb(), Some(0xe8006a));
-        // A preset's own colour is untouched by it.
-        assert_eq!(Accent::Plum.rgb(), Some(0x8a5cc2));
-        remember_custom_accent(None);
+    fn a_default_theme_paints_the_systems_backgrounds_and_a_lifted_dark_popover() {
+        let colours = window_colours(Half::default(), Half::default(), system());
+        assert_eq!(hex_colour(colours.light).as_ref(), "#ffffff");
+        assert_eq!(colours.light_popover, colours.light);
+        assert_eq!(hex_colour(colours.dark).as_ref(), "#1e1e1e");
+        assert_eq!(colours.dark_popover, lift(system().1, 0.06));
     }
 
     #[test]
-    fn pure_black_is_black_and_off_is_the_systems_dark_lifted() {
-        let system = srgb_rgba(30. / 255., 30. / 255., 30. / 255.);
-        let (background, popover) = dark_window_colours(true, system);
-        assert_eq!(hex_colour(background).as_ref(), "#000000");
-        assert_eq!(hex_colour(popover).as_ref(), "#111111");
-        let (background, popover) = dark_window_colours(false, system);
-        assert_eq!(hex_colour(background).as_ref(), "#1e1e1e");
-        assert_eq!(popover, lift(system, 0.06));
+    fn a_black_dark_half_lifts_its_popover_to_0f0f0f() {
+        let dark = Half {
+            background: Some(0x000000),
+            accent: None,
+        };
+        let colours = window_colours(Half::default(), dark, system());
+        assert_eq!(hex_colour(colours.dark).as_ref(), "#000000");
+        assert_eq!(hex_colour(colours.dark_popover).as_ref(), "#0f0f0f");
+        assert_eq!(hex_colour(colours.light).as_ref(), "#ffffff");
+    }
+
+    #[test]
+    fn a_light_half_background_is_its_own_popover_too() {
+        let light = Half {
+            background: Some(0xfff4f8),
+            accent: None,
+        };
+        let colours = window_colours(light, Half::default(), system());
+        assert_eq!(hex_colour(colours.light).as_ref(), "#fff4f8");
+        assert_eq!(colours.light_popover, colours.light);
+    }
+
+    #[test]
+    fn accents_fall_back_per_half_to_the_system_then_to_blue() {
+        let sys = Some((srgb_rgba(1., 0., 0.), srgb_rgba(0., 1., 0.)));
+        // Nothing chosen: the system's, or none of our own.
+        assert_eq!(resolve_accents(None, None, None), None);
+        assert_eq!(resolve_accents(None, None, sys), sys);
+        // One half chosen: the other keeps the system's.
+        let (light, dark) = resolve_accents(Some(0xe8006a), None, sys).unwrap();
+        assert_eq!(super::rgba_u32(light), 0xe8006a);
+        assert_eq!(dark, srgb_rgba(0., 1., 0.));
+        // One half chosen and no system accent: the other is the kit's blue.
+        let (light, dark) = resolve_accents(None, Some(0xe8006a), None).unwrap();
+        assert_eq!(super::rgba_u32(light), 0x007aff);
+        assert_eq!(super::rgba_u32(dark), 0xe8006a);
     }
 }
 

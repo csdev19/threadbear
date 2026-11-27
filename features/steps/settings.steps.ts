@@ -1,9 +1,12 @@
 // The Settings window (features/settings.feature).
-import { Then, When } from '@cucumber/cucumber';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Given, Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 /** The Settings window while it's open, from either app's dump. */
-type SettingsInfo = { tab: string; accent?: string; accentCustom?: string | null; accentWarning?: boolean; pureBlack?: boolean; windowBackground?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
+type SettingsInfo = { tab: string; theme?: string; themeName?: string; themes?: { id: string; name: string }[]; accentNow?: string; themeEditor?: { title: string; name: string; canSave: boolean; problem: string | null; lightLine: string; darkLine: string } | null; accentWarning?: boolean; windowBackground?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
 const shown = (d: unknown) => (d as { settingsWindow?: SettingsInfo | null }).settingsWindow;
 
 When('I open Settings', async function (this: ThreadbearWorld) {
@@ -63,26 +66,82 @@ When('I press the {word} arrow in Settings', async function (this: ThreadbearWor
   await this.app.do({ cmd: 'arrow', dir, settings: true });
 });
 
-// Appearance's accent and spacing, this app's own (GPUI only).
-Then('Settings says the accent is {string}', async function (this: ThreadbearWorld, accent: string) {
-  await this.until(`the accent ${accent}`, (d) => shown(d)?.accent === accent);
-});
-
+// Appearance's spacing, this app's own (GPUI only).
 Then('Settings says the spacing is compact', async function (this: ThreadbearWorld) {
   await this.until('Compact spacing', (d) => shown(d)?.compact === true);
 });
 
-// The Custom accent and Pure black (docs/specs/custom-theme.md).
-When('I enter {string} as the custom accent in Settings', async function (this: ThreadbearWorld, hex: string) {
-  await this.app.do({ cmd: 'accent-hex', hex, settings: true });
+// Themes (docs/specs/themes.md).
+Given('the settings were saved before themes, with a custom accent and Pure black', async function (this: ThreadbearWorld) {
+  const home = (await this.app.do({ cmd: 'data-dir' })).replace(/^.*?ok /, '').trim();
+  // Written while the app is quit, so it can't write its own over it.
+  await this.app.relaunch(() => {
+    const file = path.join(home, 'desktop-settings.json');
+    const saved = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+    delete saved.theme;
+    delete saved.themes;
+    fs.writeFileSync(file, JSON.stringify({ ...saved, accent: 'custom', accentCustom: '#e8006a', pureBlack: true }));
+  });
+  await this.until('the app connected again', (d) => d.connection === 'connected', 30_000);
 });
 
-Then('Settings says the custom accent is {string}', async function (this: ThreadbearWorld, hex: string) {
-  await this.until(`the custom accent ${hex}`, (d) => shown(d)?.accentCustom === hex);
+Then('Settings shows the theme {string} selected', async function (this: ThreadbearWorld, name: string) {
+  await this.until(`the theme ${name} selected`, (d) => shown(d)?.themeName === name);
 });
 
-Then('Settings says Pure black is {word}', async function (this: ThreadbearWorld, state: string) {
-  await this.until(`Pure black ${state}`, (d) => shown(d)?.pureBlack === (state === 'on'));
+Then('Settings lists the themes {string}', async function (this: ThreadbearWorld, list: string) {
+  const want = list.split(',').map((n) => n.trim());
+  await this.until(`themes ${list}`, (d) => JSON.stringify(shown(d)?.themes?.map((t) => t.name)) === JSON.stringify(want));
+});
+
+Then('the accent in use is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`the accent ${hex}`, (d) => shown(d)?.accentNow === hex);
+});
+
+When('I set {string} to {string} in the theme editor', async function (this: ThreadbearWorld, field: string, value: string) {
+  await this.until('the theme editor open', (d) => Boolean(shown(d)?.themeEditor));
+  // The sheet slides in for 250 ms; a press on its Save before it settles
+  // lands where the button is going, not where it is, and misses.
+  await new Promise((r) => setTimeout(r, 300));
+  await this.app.do({ cmd: 'theme-editor-set', field, value, settings: true });
+});
+
+Then('the theme editor can save', async function (this: ThreadbearWorld) {
+  await this.until('the editor can save', (d) => shown(d)?.themeEditor?.canSave === true);
+});
+
+Then('the theme editor cannot save', async function (this: ThreadbearWorld) {
+  await this.until('the editor cannot save', (d) => shown(d)?.themeEditor?.canSave === false);
+});
+
+Then('the theme editor says the problem is {string}', async function (this: ThreadbearWorld, words: string) {
+  await this.until(`the problem "${words}"`, (d) => shown(d)?.themeEditor?.problem?.includes(words));
+});
+
+Then("the theme editor's light line says {string}", async function (this: ThreadbearWorld, words: string) {
+  await this.until(`the light line "${words}"`, (d) => shown(d)?.themeEditor?.lightLine.includes(words));
+});
+
+When('I delete the selected theme in Settings', async function (this: ThreadbearWorld) {
+  const id = shown(await this.app.dump())?.theme;
+  assert.ok(id && id !== 'default', 'no theme of your own is selected');
+  await this.app.do({ cmd: 'theme-delete', id, settings: true });
+});
+
+/** What the last import answered, when it was a refusal. */
+let refusal: string | null = null;
+When('I import this theme in Settings', async function (this: ThreadbearWorld, text: string) {
+  refusal = null;
+  try {
+    const out = await this.app.do({ cmd: 'theme-import', text, settings: true });
+    if (!/^(\S+ )?ok\b/.test(out)) refusal = out;
+  } catch (e) {
+    refusal = (e as Error).message;
+  }
+});
+
+Then('Settings refused the theme, saying {string}', function (this: ThreadbearWorld, words: string) {
+  assert.ok(refusal?.includes(words), `the import answered ${JSON.stringify(refusal)}`);
 });
 
 Then('the window background is {string}', async function (this: ThreadbearWorld, hex: string) {

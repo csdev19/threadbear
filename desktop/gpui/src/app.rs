@@ -22,6 +22,10 @@ use threadbear_core::inbox::{self, iso_time, ThreadSummary};
 use threadbear_core::logins::RunnerLogins;
 use threadbear_core::navigation::NavigationHistory;
 use threadbear_core::shortcuts::ShortcutBindings;
+use threadbear_core::theme::{
+    check_readable, default_theme, migrate, new_id, parse_share_json, split_saved, to_saved,
+    unique_name, ImportError, Theme as UserTheme, DEFAULT_ID,
+};
 use threadbear_dock::{DockLayout, DockModel, DockView};
 use tokio::sync::mpsc;
 
@@ -70,6 +74,16 @@ pub struct Threadbear {
     /// say), so the app's keys and menus still reach the shell's actions.
     pub(crate) root_focus: FocusHandle,
     pub(crate) settings: Settings,
+    /// The user's own themes, in saved order (Default is not in it).
+    pub(crate) user_themes: Vec<UserTheme>,
+    /// The selected theme's id: Default's, or one of `user_themes`.
+    pub(crate) theme_id: String,
+    /// Saved theme entries this build can't read (a newer build's), written
+    /// back after `user_themes` so they are never lost.
+    pub(crate) skipped_themes: Vec<serde_json::Value>,
+    /// The saved `theme` names something this build can't show, so the screen
+    /// is on Default but the file keeps it until the user picks a theme.
+    pub(crate) keep_saved_theme: bool,
     pub(crate) settings_dirty: bool,
     pub(crate) settings_last_save_ms: i64,
     pub(crate) settings_save_task: Option<Task<()>>,
@@ -308,6 +322,75 @@ pub struct Threadbear {
     _subs: Vec<Subscription>,
 }
 
+/// Default first, then the user's themes.
+pub(crate) fn themes_with_default(user: &[UserTheme]) -> Vec<UserTheme> {
+    std::iter::once(default_theme())
+        .chain(user.iter().cloned())
+        .collect()
+}
+
+/// The user's themes and the selected id at launch. Settings from before
+/// themes (no `theme` key) turn the old accent and Pure black into "My theme"
+/// and select it, or select Default when they were never changed. The result
+/// is written back to `saved`, which is then saved by the caller.
+/// The themes this build can't read come back as raw values, to be kept.
+pub(crate) fn launch_themes(
+    saved: &mut crate::settings::Saved,
+) -> (Vec<UserTheme>, Vec<serde_json::Value>, String) {
+    let (mut themes, skipped) = split_saved(saved.themes.as_deref().unwrap_or_default());
+    let selected = match saved.theme.clone() {
+        Some(id) => id,
+        None => {
+            let migrated = migrate(
+                saved.accent.as_deref(),
+                saved.accent_custom.as_deref(),
+                saved.pure_black,
+            );
+            match migrated {
+                Some(mut theme) => {
+                    let ids: Vec<&str> = themes
+                        .iter()
+                        .map(|t| t.id.as_str())
+                        .chain(skipped_ids(&skipped))
+                        .collect();
+                    theme.id = new_id(&theme.name, &ids);
+                    let id = theme.id.clone();
+                    themes.push(theme);
+                    id
+                }
+                None => DEFAULT_ID.to_owned(),
+            }
+        }
+    };
+    let selected = if selected == DEFAULT_ID || themes.iter().any(|t| t.id == selected) {
+        selected
+    } else {
+        DEFAULT_ID.to_owned()
+    };
+    // A saved selection that can't be shown stays in the file.
+    if saved.theme.is_none() {
+        saved.theme = Some(selected.clone());
+    }
+    saved.themes = Some(saved_list(&themes, &skipped));
+    (themes, skipped, selected)
+}
+
+/// The string ids of entries this build can't read: taken for `new_id`.
+fn skipped_ids(skipped: &[serde_json::Value]) -> impl Iterator<Item = &str> {
+    skipped
+        .iter()
+        .filter_map(|v| v.get("id").and_then(serde_json::Value::as_str))
+}
+
+/// What goes in `themes`: the readable ones, then the entries kept as they were.
+fn saved_list(themes: &[UserTheme], skipped: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    themes
+        .iter()
+        .map(to_saved)
+        .chain(skipped.iter().cloned())
+        .collect()
+}
+
 impl Threadbear {
     #[expect(
         clippy::too_many_lines,
@@ -342,27 +425,17 @@ impl Threadbear {
             window,
             cx,
         );
-        // The rest of Appearance: accent, spacing and font.
-        // The Custom colour and Pure black come first: the accent and the
-        // theme are put on the windows with them.
-        let custom = settings
-            .saved
-            .accent_custom
-            .as_deref()
-            .and_then(threadbear_core::accent::parse_hex);
-        crate::style::remember_custom_accent(custom);
-        crate::style::set_pure_black(settings.saved.pure_black.unwrap_or(false), cx);
-        let accent =
-            crate::style::Accent::from_name(settings.saved.accent.as_deref().unwrap_or("system"));
-        // Custom with no usable colour saved is the system's.
-        crate::style::set_accent_choice(
-            if accent == crate::style::Accent::Custom && custom.is_none() {
-                crate::style::Accent::System
-            } else {
-                accent
-            },
-            cx,
-        );
+        // The rest of Appearance: the theme, spacing and font. The theme's
+        // two halves are put on the windows first, as the accent and the
+        // window colours both come from it.
+        let (user_themes, skipped_themes, theme_id) = launch_themes(&mut settings.saved);
+        let keep_saved_theme = settings.saved.theme.as_deref() != Some(theme_id.as_str());
+        settings.save();
+        let launch_theme = themes_with_default(&user_themes)
+            .into_iter()
+            .find(|t| t.id == theme_id)
+            .unwrap_or_else(threadbear_core::theme::default_theme);
+        crate::style::set_theme_halves(launch_theme.light, launch_theme.dark, cx);
         crate::style::set_compact(settings.saved.compact.unwrap_or(false));
         crate::style::set_font_choice(
             settings
@@ -576,6 +649,10 @@ impl Threadbear {
             sidebar,
             root_focus: cx.focus_handle(),
             settings,
+            user_themes,
+            theme_id,
+            skipped_themes,
+            keep_saved_theme,
             settings_dirty: false,
             settings_last_save_ms: 0,
             settings_save_task: None,
@@ -1686,44 +1763,115 @@ impl Threadbear {
         cx.notify();
     }
 
-    /// Appearance's accent (`style::Accent`), kept in this app's settings file.
-    pub(crate) fn set_accent(
-        &mut self,
-        accent: crate::style::Accent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        crate::style::set_accent_choice(accent, cx);
-        self.settings.saved.accent =
-            (accent != crate::style::Accent::System).then(|| accent.name().to_owned());
-        self.look_changed(window, cx);
+    /// Default first, then the user's own themes in saved order.
+    pub(crate) fn themes(&self) -> Vec<UserTheme> {
+        themes_with_default(&self.user_themes)
     }
 
-    /// Appearance's Custom accent in this colour (0xrrggbb): picked, applied
-    /// and saved at once. The colour is kept on its own, so a preset and back
-    /// brings it again.
-    pub(crate) fn set_custom_accent(
-        &mut self,
-        rgb: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        crate::style::set_custom_accent(rgb, cx);
-        self.settings.saved.accent = Some(crate::style::Accent::Custom.name().to_owned());
-        self.settings.saved.accent_custom = Some(threadbear_core::accent::format_hex(rgb));
-        self.look_changed(window, cx);
+    /// The selected theme's id.
+    pub(crate) fn selected_theme_id(&self) -> String {
+        self.theme_id.clone()
     }
 
-    /// Appearance's Pure black switch: a black dark look, applied live.
-    pub(crate) fn set_pure_black(&mut self, on: bool, cx: &mut Context<Self>) {
-        crate::style::set_pure_black(on, cx);
-        self.settings.saved.pure_black = on.then_some(true);
-        if let Some(pane) = &self.pane {
-            pane.update(cx, |p, cx| p.remeasure_rows(cx));
+    /// Puts the selected theme's halves on every window, and keeps the
+    /// themes and the selection in the settings file.
+    fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = self
+            .themes()
+            .into_iter()
+            .find(|t| t.id == self.theme_id)
+            .unwrap_or_else(default_theme);
+        if !self.keep_saved_theme {
+            self.settings.saved.theme = Some(self.theme_id.clone());
         }
-        self.save_settings_soon(cx);
-        cx.refresh_windows();
-        cx.notify();
+        self.settings.saved.themes = Some(saved_list(&self.user_themes, &self.skipped_themes));
+        crate::style::set_theme_halves(theme.light, theme.dark, cx);
+        self.look_changed(window, cx);
+    }
+
+    /// Picks a theme, applied and saved at once. An id nobody has is Default.
+    pub(crate) fn select_theme(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_saved_theme = false;
+        self.theme_id = if self.themes().iter().any(|t| t.id == id) {
+            id.to_owned()
+        } else {
+            DEFAULT_ID.to_owned()
+        };
+        self.apply_theme(window, cx);
+    }
+
+    /// A free id for a theme, counting the entries kept unread as taken.
+    fn new_theme_id(&self, name: &str) -> String {
+        let ids: Vec<&str> = self
+            .user_themes
+            .iter()
+            .map(|t| t.id.as_str())
+            .chain(std::iter::once(DEFAULT_ID))
+            .chain(skipped_ids(&self.skipped_themes))
+            .collect();
+        new_id(name, &ids)
+    }
+
+    /// Saves a theme. An empty id is a new one: it gets an id from its name,
+    /// is added and selected. Otherwise the user's theme with that id is
+    /// replaced in place (Default cannot be), and applied if it is the
+    /// selected one. Returns the id.
+    pub(crate) fn save_theme(
+        &mut self,
+        theme: UserTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let mut theme = theme;
+        if theme.id.is_empty() {
+            theme.id = self.new_theme_id(&theme.name);
+            self.theme_id = theme.id.clone();
+            self.keep_saved_theme = false;
+            self.user_themes.push(theme.clone());
+        } else if let Some(at) = self.user_themes.iter().position(|t| t.id == theme.id) {
+            self.user_themes[at] = theme.clone();
+        } else {
+            // An id nobody has, or Default's: nothing to replace.
+            return theme.id;
+        }
+        self.apply_theme(window, cx);
+        theme.id
+    }
+
+    /// Deletes one of the user's themes. Default cannot be deleted. Deleting
+    /// the selected one selects Default.
+    pub(crate) fn delete_theme(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.user_themes.len();
+        self.user_themes.retain(|t| t.id != id);
+        if self.user_themes.len() == before {
+            return;
+        }
+        if self.theme_id == id {
+            self.theme_id = DEFAULT_ID.to_owned();
+            self.keep_saved_theme = false;
+        }
+        self.apply_theme(window, cx);
+    }
+
+    /// Brings in a theme someone copied: a taken name gets " 2", it gets an id,
+    /// is added and selected.
+    pub(crate) fn import_theme(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<UserTheme, ImportError> {
+        let mut theme = parse_share_json(text)?;
+        check_readable(&theme)?;
+        let names: Vec<String> = self.themes().into_iter().map(|t| t.name).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        theme.name = unique_name(&theme.name, &names);
+        theme.id = self.new_theme_id(&theme.name);
+        self.theme_id = theme.id.clone();
+        self.keep_saved_theme = false;
+        self.user_themes.push(theme.clone());
+        self.apply_theme(window, cx);
+        Ok(theme)
     }
 
     /// Appearance's Spacing: Compact or Roomy.
@@ -2718,8 +2866,55 @@ struct SectionsCache {
 
 #[cfg(test)]
 mod tests {
+    use super::launch_themes;
     use serde_json::json;
     use threadbear_core::runner_settings::merge_json;
+
+    #[test]
+    fn launch_migrates_the_old_accent_once_and_selects_the_result() {
+        let mut saved = crate::settings::Saved {
+            accent: Some("custom".into()),
+            accent_custom: Some("#e8006a".into()),
+            pure_black: Some(true),
+            ..Default::default()
+        };
+        let (themes, _, selected) = launch_themes(&mut saved);
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].name, "My theme");
+        assert_eq!(selected, themes[0].id);
+        assert_eq!(saved.theme.as_deref(), Some(selected.as_str()));
+        assert_eq!(saved.themes.as_ref().map(Vec::len), Some(1));
+        // The old keys stay as they were, and a second launch changes nothing.
+        assert_eq!(saved.accent.as_deref(), Some("custom"));
+        let (again, _, selected_again) = launch_themes(&mut saved);
+        assert_eq!((again, selected_again), (themes, selected));
+    }
+
+    #[test]
+    fn launch_without_old_settings_selects_default_and_an_unknown_id_falls_back() {
+        let mut saved = crate::settings::Saved::default();
+        let (themes, _, selected) = launch_themes(&mut saved);
+        assert!(themes.is_empty());
+        assert_eq!(selected, "default");
+        saved.theme = Some("gone".into());
+        assert_eq!(launch_themes(&mut saved).2, "default");
+    }
+
+    #[test]
+    fn launch_keeps_themes_it_cannot_read_and_the_selection_naming_one() {
+        let newer = json!({ "threadbearTheme": 2, "id": "later", "name": "Later" });
+        let mut saved = crate::settings::Saved {
+            themes: Some(vec![newer.clone()]),
+            theme: Some("later".into()),
+            ..Default::default()
+        };
+        let (themes, skipped, selected) = launch_themes(&mut saved);
+        assert!(themes.is_empty());
+        assert_eq!(skipped, std::slice::from_ref(&newer));
+        assert_eq!(selected, "default");
+        assert_eq!(saved.themes, Some(vec![newer]));
+        assert_eq!(saved.theme.as_deref(), Some("later"));
+    }
 
     #[test]
     fn an_experiment_switch_keeps_the_list() {

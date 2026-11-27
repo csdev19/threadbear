@@ -56,15 +56,22 @@ pub struct Saved {
     pub inbox_order: Option<String>,
     /// `appearance`: "system", "light" or "dark" (`AppAppearance`).
     pub appearance: Option<String>,
-    /// Appearance's accent, `style::Accent`'s name. None is the system's.
+    /// The old Appearance accent's preset name (or "custom"). Older builds
+    /// still read it. This build reads it only to make "My theme" on the
+    /// first launch without a `theme`, and never changes it.
     pub accent: Option<String>,
-    /// `accentCustom`: the Custom accent's colour, "#rrggbb". Kept apart
-    /// from `accent`, so a preset and back brings it again. None until one
-    /// is picked.
+    /// `accentCustom`: the old Custom accent's colour, "#rrggbb". Read only
+    /// for the migration to a theme, never changed.
     pub accent_custom: Option<String>,
-    /// `pureBlack`: Appearance's Pure black switch, a black dark look.
-    /// Some(true) only; None is off.
+    /// `pureBlack`: the old Pure black switch. Some(true) only. Read only for
+    /// the migration to a theme, never changed.
     pub pure_black: Option<bool>,
+    /// `themes`: the user's own themes, each the share JSON plus an `id`
+    /// (`threadbear_core::theme::to_saved`). Default is not kept here.
+    pub themes: Option<Vec<Value>>,
+    /// `theme`: the selected theme's id. None means the settings come from
+    /// before themes, and launch migrates the old accent and Pure black.
+    pub theme: Option<String>,
     /// Appearance's Spacing: Some(true) is Compact. None is Roomy.
     pub compact: Option<bool>,
     /// Appearance's Font, `style::Font`'s name. None is the system's.
@@ -398,6 +405,30 @@ mod tests {
         assert_eq!(read.saved.accent.as_deref(), Some("custom"));
         assert_eq!(read.saved.accent_custom.as_deref(), Some("#e8006a"));
         assert_eq!(read.saved.pure_black, Some(true));
+    }
+
+    #[test]
+    fn the_themes_and_the_selected_one_use_their_own_keys() {
+        let path = temp_file("themes");
+        let mut s = Settings::load_from(path.clone());
+        s.saved.themes = Some(vec![serde_json::json!({
+            "id": "cs-dev",
+            "threadbearTheme": 1,
+            "name": "cs-dev",
+            "light": { "background": "#fff4f8", "accent": "#e8006a" },
+            "dark": { "background": "#000000", "accent": "#e8006a" }
+        })]);
+        s.saved.theme = Some("cs-dev".into());
+        s.save();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for key in ["\"themes\"", "\"theme\": \"cs-dev\""] {
+            assert!(text.contains(key), "{key} in {text}");
+        }
+        let read = Settings::load_from(path);
+        assert_eq!(read.saved.theme.as_deref(), Some("cs-dev"));
+        let themes = read.saved.themes.unwrap();
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0]["id"], "cs-dev");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Custom accent and pure black (desktop Appearance)
 
-Superseded in part by [themes.md](themes.md): once built, a theme owns the accent
+Superseded in part by [themes.md](themes.md), built 27 Nov 2026: a theme owns the accent
 and the dark background, and the Accent row and Pure black switch go away. The
 text-on-accent rule and the hard-to-see warning carry over.
 
