@@ -151,14 +151,21 @@ fn orb(background: u32, accent: u32, dark: bool, ring: Option<Hsla>) -> AnyEleme
             .rounded_full()
             .bg(hsla_of(accent).opacity(alpha))
     });
+    // The ring is a sibling drawn before the badge, not the holder's own
+    // border: a border paints over its children, and cut through the badge.
     div()
         .relative()
         .size(px(OUTER))
         .flex_none()
-        .rounded_full()
-        .border(px(2.))
-        .border_color(ring.unwrap_or_else(gpui_kit::transparent_black))
-        .p(px(2.))
+        .p(px(4.))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded_full()
+                .border(px(2.))
+                .border_color(ring.unwrap_or_else(gpui_kit::transparent_black)),
+        )
         .child(
             div()
                 .relative()
