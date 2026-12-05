@@ -4,9 +4,10 @@ import { acpAccounts } from './adapters/acp/agents.ts';
 import path from 'node:path';
 import { isEffortLevel, type Account, type EffortLevel, type ModelChoice } from './protocol.ts';
 import type { UsageStore } from './usage.ts';
+import { resetHint } from './reset-hint.ts';
 import type { Config } from './config.ts';
 import { isDirectory } from './fsutil.ts';
-import { experimentOn } from './experiments.ts';
+import { claudeLoginsToAdd } from './claude-logins.ts';
 
 // What a .claude.json says about its login: oauthAccount's emailAddress,
 // organizationType and billingType. Tokens live in the Keychain and are never read; this
@@ -25,8 +26,12 @@ export type LoginProfile = { email?: string; planEnded?: true };
 // CLI's file without the fields, or values this doesn't know are left usable.
 const PERSONAL_PAID = new Set(['claude_pro', 'claude_max']);
 export function readLoginProfile(claudeJsonPath: string): LoginProfile | undefined {
+  const profile = parsedFile('profile', claudeJsonPath, parseLoginProfile);
+  return profile && { ...profile };
+}
+
+function parseLoginProfile(raw: string): LoginProfile | undefined {
   try {
-    const raw = fs.readFileSync(claudeJsonPath, 'utf8');
     const parsed = JSON.parse(raw) as { oauthAccount?: { emailAddress?: unknown; organizationType?: unknown; billingType?: unknown } };
     const o = parsed.oauthAccount;
     const out: LoginProfile = {};
@@ -43,12 +48,70 @@ export function readLoginProfile(claudeJsonPath: string): LoginProfile | undefin
 // which the CLI uses for a session that names none. Only that one key is
 // read. Absent, blank or not a string: the CLI's own default.
 export function readSettingsModel(settingsPath: string): string | undefined {
+  return parsedFile('model', settingsPath, parseSettingsModel);
+}
+
+function parseSettingsModel(raw: string): string | undefined {
   try {
-    const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { model?: unknown };
+    const parsed = JSON.parse(raw) as { model?: unknown };
     return typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined;
   } catch {
     return undefined;
   }
+}
+
+// The account list is read again every 10 s (runner.ts armRescan), and a
+// .claude.json is a few hundred KB of the CLI's project history: parsing each
+// login's again every time was most of an idle runner's own work (4 Dec 2026).
+// So what a file parsed to is kept, and used again while the file's device,
+// inode, size, mtime and ctime are all as they were, which any write changes.
+// Only a file left alone for a few seconds is kept: on a disk that keeps
+// times coarsely, a second same-size write in the same tick would look like
+// the first. A file that couldn't be read (gone, EMFILE, locked) isn't kept.
+const parsedFiles = new Map<string, { stamp: string; value: unknown }>();
+const SETTLED_MS = 3_000;
+const MAX_PARSED_FILES = 256;
+function stampOf(st: fs.BigIntStats): string {
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
+function parsedFile<T>(kind: string, file: string, parse: (raw: string) => T): T | undefined {
+  const key = `${kind}\0${file}`;
+  let raw: string;
+  let stamp: string;
+  let settled: boolean;
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    stamp = stampOf(st);
+    const changedMs = Number((st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs) / 1_000_000n);
+    settled = Date.now() - changedMs > SETTLED_MS;
+    const last = parsedFiles.get(key);
+    if (settled && last?.stamp === stamp) return last.value as T;
+    // Read through one open file, and kept under that file's own stamp only
+    // if nothing wrote to it meanwhile: a symlink switched to another file
+    // after the stat above can't put one file's parse under another's stamp
+    // (Codex's and Gemini's reviews, 4 Dec 2026).
+    const fd = fs.openSync(file, 'r');
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true });
+      raw = fs.readFileSync(fd, 'utf8');
+      if (stampOf(opened) !== stamp || stampOf(fs.fstatSync(fd, { bigint: true })) !== stamp) settled = false;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    parsedFiles.delete(key);
+    return undefined;
+  }
+  const value = parse(raw);
+  if (!settled) {
+    parsedFiles.delete(key);
+    return value;
+  }
+  // Logins come and go: a runner that has seen this many paths starts over.
+  if (parsedFiles.size >= MAX_PARSED_FILES) parsedFiles.clear();
+  parsedFiles.set(key, { stamp, value });
+  return value;
 }
 
 // "claude-fable-5-1[1m]" is the 1M-context form of "claude-fable-5-1".
@@ -140,23 +203,29 @@ export function discoverAccounts(cfg: DiscoveryConfig): Account[] {
   for (const { id, dir } of numbered('claude')) {
     if (isDirectory(dir)) out.push(claudeAccount(id, dir, readLoginProfile(path.join(dir, '.claude.json'))));
   }
-  // Folders runner.json names (claudeLogins experiment), used as written. A
-  // missing one is skipped and shows up on a later rescan.
-  // An id or folder another login already has (an ACP agent's id included) loses.
-  const acp = acpAccounts({ home: cfg.userHome, pathEnv: cfg.pathEnv, paths: { cursor: cfg.cursorPath, opencode: cfg.opencodePath, grok: cfg.grokPath, antigravity: cfg.antigravityPath } });
-  if (cfg.home && cfg.claudeLogins?.length && experimentOn(cfg.home, 'claudeLogins')) {
-    for (const { id, dir } of cfg.claudeLogins) {
-      if (!isDirectory(dir) || out.some((a) => a.id === id || path.resolve(a.configDir) === path.resolve(dir)) || acp.some((a) => a.id === id)) continue;
-      out.push(claudeAccount(id, dir, readLoginProfile(path.join(dir, '.claude.json'))));
-    }
-  }
   const codex = cfg.codexMainDir ? [{ id: 'codex-main', dir: cfg.codexMainDir }] : [];
   for (const { id, dir } of [...codex, ...numbered('codex')]) {
     if (isCodexLogin(dir)) out.push(codexAccount(id, dir));
   }
+  const acp = acpAccounts({ home: cfg.userHome, pathEnv: cfg.pathEnv, paths: { cursor: cfg.cursorPath, opencode: cfg.opencodePath, grok: cfg.grokPath, antigravity: cfg.antigravityPath } });
+  // Folders runner.json's claudeLogins lists, after the Claude
+  // logins found here, so one of those always wins a clash.
+  if (cfg.claudeLogins?.length) {
+    const all = [...out, ...acp];
+    const claudeCount = out.filter((a) => a.provider === 'claude').length;
+    const added = claudeLoginsToAdd(
+      cfg.claudeLogins,
+      { ids: all.map((a) => a.id), dirs: all.map((a) => a.configDir) },
+      {
+        never: [cfg.userHome, cfg.claudeMainDir, path.join(cfg.userHome, '.claude'), path.join(cfg.userHome, '.codex'), ...(cfg.codexMainDir ? [cfg.codexMainDir] : [])],
+        notIn: [cfg.tokenStatsAccountsDir, ...(cfg.accountsDir ? [cfg.accountsDir] : [])],
+      },
+    );
+    out.splice(claudeCount, 0, ...added.map(({ id, dir }) => claudeAccount(id, dir, readLoginProfile(path.join(dir, '.claude.json')))));
+  }
   out.push(...acp);
   for (const a of out) {
-    const note = cfg.accountNotes && Object.hasOwn(cfg.accountNotes, a.id) ? cfg.accountNotes[a.id] : undefined;
+    const note = cfg.accountNotes?.[a.id];
     if (note) a.note = note;
   }
   const hidden = new Set(cfg.hiddenLogins ?? []);
@@ -198,7 +267,8 @@ function settingsModel(account: Account): string | undefined {
 }
 
 // What the registry needs from the UsageStore (usage.ts).
-export type AccountUsageSource = Pick<UsageStore, 'usageFor' | 'identityFor'>;
+// `now`, the store's clock, for the reset hint; Date.now() without it.
+export type AccountUsageSource = Pick<UsageStore, 'usageFor' | 'identityFor'> & Partial<Pick<UsageStore, 'now'>>;
 // What the registry needs from SignInState (sign-in-state.ts).
 export type AccountSignInSource = { view(account: Account): { signedOut?: true; loginEndsAt?: string } };
 
@@ -226,6 +296,11 @@ export class AccountRegistry {
   onChange(fn: (accounts: Account[]) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** The next list() reads the folders again: a login folder was just made or taken away. */
+  rescanNow(): void {
+    this.at = 0;
   }
 
   // Re-scans at most every 10 seconds so a newly added login shows up
@@ -322,6 +397,8 @@ export class AccountRegistry {
     out.title = out.provider === 'codex' ? codexTitle(out.email, out.id) : out.provider === 'claude' ? (out.email ?? out.id) : out.title;
     const usage = ended ? undefined : this.usage.usageFor(out);
     if (usage) out.usage = usage;
+    const hint = resetHint(out, this.usage.now?.() ?? Date.now());
+    if (hint) out.resetHint = hint;
     return out;
   }
 

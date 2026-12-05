@@ -19,7 +19,8 @@ type ProviderInfo = {
   loginCommand: string  // run in a Terminal to sign a login in ("claude auth login")
   effort: "claude" | "codex" | "none" // which effort levels it offers: Claude's,
                         // those plus Codex's ultra, or none of Threadbear's own
-                        // (Grok: "codex", each model's effortLevels narrowing it)
+                        // (Grok: "codex"; Antigravity and OpenCode: "claude",
+                        // each model's effortLevels narrowing it)
   autoMode: "classifier" | "asks"     // Auto: a classifier judges each action, or
                         // it behaves like Ask (Codex)
   rewind: boolean       // can go back to an earlier message
@@ -48,8 +49,8 @@ type Account = {
   plan?: string         // "Max", "Team", "Pro Lite"
   note?: string         // Mike's own note for the account ("Convex work only")
   usage?: AccountUsage  // absent when nothing is known (and from older runners)
-  signedOut?: boolean   // Claude: no turn can run on it until someone signs it
-                        // in again (see "Signed out" under Pools). Pools skip it
+  signedOut?: boolean   // Claude or Codex: no turn can run on it until someone
+                        // signs it in again (see "Signed out" under Pools). Pools skip it
   loginEndsAt?: string  // Claude: when this sign-in ends and can't be renewed
                         // (28 days after signing in, from Claude Code 2.1.325).
                         // Clients warn a few days ahead
@@ -68,6 +69,19 @@ type Account = {
                         // isn't coming). Pools and the default account skip
                         // it; clients say "Plan ended", and offer no sign-in
                         // or reset for it
+  resetHint?: ResetHint // a usage reset worth using now (Pools, "Telling Mike
+                        // about resets"). Worked out by the runner alone, so
+                        // every client draws the same; absent when there's
+                        // nothing to say
+}
+
+type ResetHint = {
+  why: "out" | "expiring" // out: blocked, or under 1% in its 5-hour or weekly
+                        // window. expiring: the soonest reset expires within 3
+                        // days and the week is under 70% left. An unknown why
+                        // is drawn as out
+  available: number     // resets left, at least 1
+  nextExpiresAt?: string // when the soonest expires
 }
 
 // "ultra" is Codex's multi-agent level. Claude never offers it.
@@ -93,15 +107,18 @@ type UsageWindow = {
 type AccountUsage = {
   windows: UsageWindow[]
   readAt: string        // when the newest reading in it was taken
-  source: "tokenStats" | "live" // where the newest reading came from: Token
-                        // Stats' limits.json, or the account's own turns
+  source: "tokenStats" | "live" | "shared" // where the newest reading came from: Token
+                        // Stats' limits.json, the account's own turns, or
+                        // another runner's reading of the same login
   stale?: boolean       // Token Stats hasn't written for 15 minutes and
                         // there's no live reading since
   blocked?: boolean     // the provider says this login is at its limit
   notice?: string       // Token Stats' own note ("64,390 credits · 2 limit resets available")
-  resets?: { available: number, nextExpiresAt?: string } // Codex: the usage
-                        // resets it has left, from its last read (Pools,
-                        // "Usage resets"); left out once the soonest has expired
+  resets?: { available: number, nextExpiresAt?: string, readAt?: string }
+                        // Codex: the usage resets it has left, from the newest
+                        // read of them on any runner (Pools, "Usage resets");
+                        // readAt is when that read was. Left out once the
+                        // soonest has expired
 }
 
 type CliStatus = {
@@ -144,6 +161,8 @@ type Pool = {
   folders?: string[]    // ~ allowed; a new thread under one starts on this pool
   icon?: string         // an SF Symbol name Mike picked ("leaf"); absent, the app picks one
   builtIn?: boolean     // from the code default, not runner.json
+  backup?: Record<string, boolean> // per login id: true marks it a backup, false a main
+                        // one (Grok and OpenCode logins default to backup); keep it when saving
 }
 
 type ThreadStatus =
@@ -192,6 +211,8 @@ type ThreadSummary = {
   snoozedUntil?: string
   snoozedUntilRestart?: true // hibernating until the runner next starts;
                         // snoozedUntil is then 9999-12-31T00:00:00.000Z
+  wakeOnEmptyInbox?: true // with snoozedUntil: or until the Inbox empties,
+                        // if that comes first (hibernation.md, "Or if inbox empties")
   snoozedUntilRelease?: true // with snoozedUntilRestart: only a start on
                         // another release than the one it went to sleep on
   wakeWhen?: { said: string, topic?: string, pending?: true, agent?: true }
@@ -207,6 +228,9 @@ type ThreadSummary = {
                         // what this thread landed (wait_for_app_restart);
                         // only while snoozedUntil is set. With an unfinished
                         // waitingOn, the sidebar puts it under Running.
+  awaitingRuns?: true   // hibernating until GitHub workflow runs finish
+                        // (end_turn's waitForRuns); only while snoozedUntil
+                        // is set. Under Running as "Until its GitHub workflows finish".
   awaitingApp?: { commit?, short? } // waiting to hear the app restarted onto
                         // a build with this commit (wait_for_app_restart),
                         // hibernating or not, and under a day old; {} when
@@ -215,6 +239,12 @@ type ThreadSummary = {
                         // ready or building app has the commit.
   startedBy?: { kind, label, icon?, threadId?, threadTitle?, why? } // who
                         // started it when Mike didn't (Who started a thread)
+  outside?: { source: string, since: string } // outside content (an email)
+                        // started its agent's work without Mike since he last
+                        // wrote: until he does, it runs on no more than Auto
+                        // and asks before sending (outside.md, Outside content)
+  outsideAt?: string    // the last time outside content reached its agent
+                        // without Mike; what it saves to memory is an offer
   detached?: true       // a thread another thread started that doesn't
                         // nest under it in the sidebar (Nested threads)
   asked?: string        // Mike's last message to it, one line, <= 140 chars
@@ -233,15 +263,16 @@ type ThreadSummary = {
                         // while archivedAt is set (Who archived a thread)
   archiveVerdict?: "worked" | "didntWork" | "notNeeded" | "didntNeedToSee" | "gladISaw" | "notSure" // how it went, Mike's
                         // pick from the done card's Archive menu
-  quietlyArchived?: { at: string, why: string } // archived by the quiet
-                        // inbox for Mike's own threads (experiment
-                        // quietInboxMine): when, and the strong model's one
-                        // line on why he didn't need to see it. Only while
-                        // archivedAt is set and archivedBy is "threadbear"
-                        // (threads.md, "Inbox guess")
+  quietlyArchived?: { at: string, why: string } // archived by Quiet inbox
+                        // for your own threads (Settings.quietInbox): when,
+                        // and the strong model's one line on why you didn't
+                        // need to see it. Only while archivedAt is set and
+                        // archivedBy is "threadbear" (threads.md, "Inbox guess")
   coordinatorProjectId?: string // Optional project coordinator. Nonempty project id;
-                        // shown under Coordinators before Starred, even asleep.
-                        // Archived still wins. Missing or malformed: ordinary thread.
+                        // identifies the project home to open on desktop. Sorts
+                        // through the ordinary sections (Hibernating when idle,
+                        // Inbox when needing the user, Starred when starred).
+                        // Missing or malformed: ordinary thread.
                         // Mirrored in thread/index rows from backend API 102.
                         // No registry on another Mac is required to show its row.
                         // Reading leaves open questions waiting; replying uses
@@ -293,6 +324,14 @@ type ThreadSummary = {
                         // Showing panels). Absent when there's none
   share?: ThreadShare   // who else can read it on the website (see
                         // Sharing). Absent until it's first shared
+  waitState?: WaitState // what it's waiting on, worked out by the runner (see
+                        // Wait state in needs-you.md). Absent from older runners
+  pendingReviews?: number // design reviews waiting for an answer
+  moving?: { moveId: string, to: string, toName: string, state: string, note?: string }
+                        // while it moves to another runner, and for a minute
+                        // after that fails (see moves.md)
+  looseEnds?: { seq: number, ends: LooseEnd[], at: string } // what's still open on its
+                        // last done card (see Loose ends in threads.md)
 }
 
 // A thread's own worktree, as its summary shows it (see Worktrees).
@@ -325,7 +364,10 @@ type Action = {
   url?: string          // kind "url": an http or https page (normalised). The
                         // client opens it itself, on the device it was pressed
                         // on: no RPC, nothing in the transcript. The phone
-                        // gets these through Sync (`links`) An older
+                        // gets these through Sync (`links`) for active
+                        // (unarchived) threads; archived threads omit them so
+                        // listing the den never kicks off folder patch reads.
+                        // An older
                         // client reads the unknown kind as a command and
                         // calls `actions.run`, which opens it on the runner's
                         // Mac and answers `{ ok: true, durationMs }`
@@ -346,7 +388,7 @@ type Hook = {
   command: string       // run in `folder`, as an action's command is
   exec?: string         // for a patch trusted by its hash: what the runner
                         // really runs, `command`'s script by absolute path
-                        // (see "Trusting a folder's patches"); show `command`
+                        // (see "Trusting a repo's patches"); show `command`
   edited?: string       // only after a turn that edited a file matching this glob, relative to `folder` ("**/*.ts")
   tell: "failures" | "always" | "never"  // when its result is sent to the agent as a message (see Patches)
   patch: string
@@ -370,17 +412,18 @@ type PatchInfo = {
                         // built-in's project folder
   projectId?: string
   error?: string        // the file couldn't be loaded, and gives nothing until it's fixed
-  untrusted?: "new" | "changed" // a project's patch file that isn't trusted yet, so
-                        // wasn't loaded and gives nothing: "new" when nothing
-                        // from its folder is trusted, "changed" when an earlier
-                        // version was (see "Trusting a folder's patches")
-  hash?: string         // with untrusted: the version patches.trust would trust
-  helpers?: string[]    // with untrusted: the local files it imports or names
-                        // (absolute), whose text the hash covers too
-  changes?: {          // with untrusted "changed": what differs from the version
-                        // last trusted there (see "What changed"). Says only
-    since?: string      // ISO time that version was trusted
-    recheck?: true      // only hashes from before 6 Nov's version 3 there
+  untrusted?: "new" | "changed" // a project's patch file that isn't trusted, so
+                        // wasn't loaded and gives nothing: "new" when its repo
+                        // isn't trusted, "changed" when it is but this folder
+                        // waits again or a script it runs by itself changed
+                        // (see "Trusting a repo's patches")
+  hash?: string         // with untrusted: the version patches.trust is checked against
+  helpers?: string[]    // with untrusted: the files in its .threadbear folder
+                        // it imports (absolute)
+  changes?: {          // with untrusted "changed": why (see "What changed")
+    note?: string       // the folder waits again, and why
+    since?: string      // ISO time the scripts were last approved
+    recheck?: true      // older runners only
     files?: { path: string; was: "changed" | "added" | "removed";
               commits?: { sha: string; subject: string }[]; moreCommits?: number;
               uncommitted?: true; diff?: string }[] // path from the folder holding
@@ -468,9 +511,6 @@ type Project = {
   stateUpdatedAt?: string
   archived?: boolean
   icon?: ProjectIcon    // absent until the librarian has found or picked one
-  parentId?: string     // the project it's a part of (see Projects,
-                        // "Parts"); absent for a project of its own, and
-                        // from a runner before parts
   threadCount: number   // threads in it, put away ones included
   lastActivityAt?: string // its newest thread's lastActivityAt
 }
@@ -520,6 +560,7 @@ type LibrarianReason =
   | "moved"             // the thread changed folder
   | "catch-up"          // more turns since its last look (at most hourly)
   | "asked"             // librarian.run, or a backfill
+  | "waited-on"         // another thread is waiting on this one
   | "notes"             // a project's notes went past 12,000 characters and
                         // were rewritten shorter (an entry only: threadId is
                         // "", projectIds has the project; the old notes are
@@ -719,6 +760,11 @@ type Settings = {
                         // about to go unused (runner/src/spare-week.ts);
                         // runner.json spareWeek, on unless false. Absent
                         // from an older runner: clients show no switch
+  quietInbox?: boolean  // archive your own finished threads when a strong
+                        // model judges you didn't need to read the reply
+                        // (runner/src/runner/inbox-guess.ts); runner.json
+                        // quietInbox, off unless true. Absent from an older
+                        // runner: clients show no switch
   fullSync: boolean     // full sync, as runner.json's sync.full says; it
                         // takes effect when the runner next starts
                         // (docs/convex-backend.md, "Full sync"; `tb settings full on|off`)
@@ -728,6 +774,9 @@ type Settings = {
                              // no titles or librarian
     privateFolders: string[] // folders (and everything under them) whose
                              // text is never sent; "~/" paths as written
+    providers: Provider[] | null // the providers small jobs may use; null: the default
   }
+  experiments: { id: string, name: string, does: string, on: boolean }[]
+                        // every experiment there is, oldest first (always sent)
 }
 ```

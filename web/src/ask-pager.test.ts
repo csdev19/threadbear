@@ -26,14 +26,13 @@ test('a long paragraph counts a line per 95 characters', () => {
 });
 
 test('the why joins the action, with a full stop when the action has none', () => {
-  // Two asks of two lines each are 26 + 2 * 117 = 260 - 23 * 2 = 234, fits;
+  // Two asks of two lines each are 26 + 2 * (12 + 46 + 46) = 234, fits;
   // of three lines each, 280, pages. 40 + ". " + 148 is 190: two lines.
   const two = { action: 'a'.repeat(40), why: 'b'.repeat(148), options: ['Yes'] };
   const three = { ...two, why: 'b'.repeat(149) };
   assert.equal(isPaged([two, two]), false);
   assert.equal(isPaged([three, three]), true);
-  // An action that ends a sentence takes no extra stop: the same length as
-  // `two` plus one stays at two lines.
+  // An action that already ends a sentence takes no extra stop.
   const stopped = { action: `${'a'.repeat(39)}.`, why: 'b'.repeat(149), options: ['Yes'] };
   assert.equal(isPaged([stopped, stopped]), false);
 });

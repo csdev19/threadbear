@@ -64,6 +64,9 @@ struct LinkPrefs {
     web_link_click: Option<String>,
     /// The PR tab's Merge, as its menu's Default set it (pr_view.rs).
     pr_merge_method: Option<String>,
+    /// `prsInPane`: Settings > General > Panels' Open pull requests in the pane.
+    /// None is on. Off, a PR link goes where any other web link goes.
+    prs_in_pane: Option<bool>,
     /// Kinds of file Mike said always open in their app, from the open
     /// gate's question ("Always open .tandem in Tandem"). Read one by one,
     /// so an entry edited by hand into something else is dropped alone,
@@ -130,6 +133,15 @@ pub(crate) fn web_click() -> WebLinkAction {
             .and_then(WebLinkAction::from_key)
     })
     .unwrap_or_default()
+}
+
+/// Whether a plain click on a PR link opens its panel beside the thread.
+pub(crate) fn prs_in_pane() -> bool {
+    with_prefs(|p| p.prs_in_pane).unwrap_or(true)
+}
+
+pub(crate) fn set_prs_in_pane(on: bool) {
+    save_prefs(|p| p.prs_in_pane = Some(on));
 }
 
 pub(crate) fn set_file_click(action: FileLinkAction) {
@@ -461,13 +473,21 @@ impl ThreadPane {
                     cx,
                 );
             }
-            // A PR opens as a tab in the pane; ⌘-click still takes it to
-            // the browser.
+            // A PR opens as a panel beside the thread (unless turned off in
+            // Settings); ⌘-click still takes it to the browser.
             Some(LinkTarget::Web(web))
-                if !command && crate::pr_view::pr_url(&web).is_some() && self.owns_pane(cx) =>
+                if !command
+                    && prs_in_pane()
+                    && crate::pr_view::pr_url(&web).is_some()
+                    && self.owns_pane(cx) =>
             {
                 self.open_pr_link(&web, cx)
             }
+            // A page on the site of one of the thread's web panels (a
+            // Storybook story) opens in that panel; ⌘-click still takes it
+            // to the browser.
+            Some(LinkTarget::Web(web))
+                if !command && self.owns_pane(cx) && self.open_in_its_panel(&web, cx) => {}
             Some(LinkTarget::Web(web)) => {
                 self.open_web_link(&web, WebLinkAction::for_click(command, web_click()), cx)
             }
@@ -528,27 +548,45 @@ impl ThreadPane {
         }
     }
 
-    /// A PR's tab in the pane beside this thread, opening the pane if it's shut.
+    /// A PR's panel beside this thread (tabbed with Highlights if open, else
+    /// down the right).
     fn open_pr_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        let thread = self.summary.clone();
+        let cwd = Some(self.summary.cwd.clone());
         let Some(app) = self.composer.read(cx).app.upgrade() else {
             return;
         };
+        app.update(cx, |app, cx| app.open_pr_panel(url, cwd, cx));
+    }
+
+    /// `url` in the thread's web panel on its site, shown in the pane, if
+    /// it has one: false if not.
+    fn open_in_its_panel(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = crate::web_panels::panel_for_link(&self.summary, url).map(|p| p.id)
+        else {
+            return false;
+        };
+        let Some(app) = self.composer.read(cx).app.upgrade() else {
+            return false;
+        };
+        let thread = self.summary.clone();
+        crate::web_panels::visit(&thread, &panel, url, cx);
         let side = app.read(cx).side.clone();
-        let section = side.update(cx, |side, cx| {
-            side.open_pr(url, &thread, cx);
-            side.section_for(&thread)
-        });
-        show_pane(&app, &section, cx);
+        side.update(cx, |side, cx| side.choose_section(&thread.id, &panel, cx));
+        show_pane(&app, &panel, cx);
+        true
     }
 
     /// A web page where `action` says: the browser, or the pane (only the
     /// selected thread's has one; elsewhere the browser). A PR in the pane
-    /// is its own tab, not GitHub's page.
+    /// is its own tab, not GitHub's page, and a page on a web panel's site
+    /// opens in that panel.
     fn open_web_link(&mut self, url: &str, action: WebLinkAction, cx: &mut Context<Self>) {
         if action == WebLinkAction::Panel && self.owns_pane(cx) {
             if crate::pr_view::pr_url(url).is_some() {
                 return self.open_pr_link(url, cx);
+            }
+            if self.open_in_its_panel(url, cx) {
+                return;
             }
             let thread = self.summary.clone();
             if let Some(app) = self.composer.read(cx).app.upgrade() {
@@ -573,9 +611,8 @@ impl ThreadPane {
         open_gate::open_link(url, self.origin(), &self.summary.cwd, cx);
     }
 
-    /// A file in the pane beside the transcript, opening the pane if it's
-    /// closed (`PaneModel.show`), with the `lines` a link named (`a.ts:12-18`)
-    /// tinted and scrolled to.
+    /// A file or folder in a normal panel beside the transcript, with the
+    /// `lines` a link named (`a.ts:12-18`) tinted and scrolled to.
     fn preview_in_pane(
         &mut self,
         path: &str,
@@ -586,12 +623,9 @@ impl ThreadPane {
         let Some(app) = self.composer.read(cx).app.upgrade() else {
             return;
         };
-        let side = app.read(cx).side.clone();
-        let section = side.update(cx, |side, cx| {
-            side.preview_path_at(path, None, lines, &thread, cx);
-            side.section_for(&thread)
+        app.update(cx, |app, cx| {
+            app.open_preview_panel(path, None, lines, false, None, &thread, cx)
         });
-        show_pane(&app, &section, cx);
     }
 }
 
@@ -654,6 +688,7 @@ pub(crate) fn link_aware(
     let menu_row = row.clone();
     div()
         .id(("reply-links", ix))
+        .w_full()
         .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
             pointer_moved(&moved_pane, &moved_thread, &moved_row, event, window, cx)
         })
@@ -1130,7 +1165,7 @@ fn rested(
 
 /// A rest on a PR link starts reading the PR, ahead of the click (pr_view.rs `preload_pr`).
 fn preload_pr(pane: &WeakEntity<ThreadPane>, url: &str, cx: &mut App) {
-    if crate::pr_view::pr_url(url).is_none() {
+    if !prs_in_pane() || crate::pr_view::pr_url(url).is_none() {
         return;
     }
     let Some(app) = pane.upgrade().and_then(|p| p.read(cx).app.upgrade()) else {
@@ -1190,6 +1225,7 @@ enum Card {
     Page {
         title: String,
         detail: String,
+        footer: String,
     },
     File {
         words: rules::PeekWords,
@@ -1297,17 +1333,36 @@ fn first_lines_of(path: &Path) -> Option<Vec<String>> {
 }
 
 impl ThreadPane {
+    /// A web page's card: what a click does says so when it opens in one of
+    /// the thread's web panels (`open_in_its_panel`).
+    fn page_card(&self, web: &str, words: &str) -> Card {
+        let words = rules::page_peek(web, words);
+        let footer = match crate::web_panels::panel_for_link(&self.summary, web) {
+            Some(panel) => format!(
+                "Click to open in {}. {} for your browser.",
+                panel.title,
+                if cfg!(target_os = "macos") {
+                    "⌘-click"
+                } else {
+                    "Ctrl-click"
+                }
+            ),
+            None => words.footer,
+        };
+        Card::Page {
+            title: words.title,
+            detail: words.detail,
+            footer,
+        }
+    }
+
     /// The card for the link `url` in `row`, or None for one with no card:
     /// another Mac's file, which isn't here to look at.
     fn peek_card(&self, url: &str, row: &str) -> Option<Card> {
         match self.link_target(url)? {
             LinkTarget::Web(web) => {
                 let words = self.link_words(row, url).unwrap_or_default();
-                let words = rules::page_peek(&web, &words);
-                Some(Card::Page {
-                    title: words.title,
-                    detail: words.detail,
-                })
+                Some(self.page_card(&web, &words))
             }
             LinkTarget::File(_) if self.summary.is_remote() => None,
             LinkTarget::File(None) => None,
@@ -1353,7 +1408,11 @@ impl ThreadPane {
             return None;
         }
         Some(match self.peek_card_named(url, title)? {
-            Card::Page { title, detail } => crate::chips::words_card(&title, &detail, cx),
+            Card::Page {
+                title,
+                detail,
+                footer,
+            } => crate::chips::words_card_saying(&title, &detail, &footer, cx),
             Card::File { words, picture } => file_card(&words, &picture, cx),
         })
     }
@@ -1363,20 +1422,14 @@ impl ThreadPane {
     pub(crate) fn ask_link_words(&self, title: &str, url: &str) -> Option<(String, String)> {
         has_card(url).then_some(())?;
         Some(match self.peek_card_named(url, title)? {
-            Card::Page { title, detail } => (title, detail),
+            Card::Page { title, detail, .. } => (title, detail),
             Card::File { words, .. } => (words.title, words.detail),
         })
     }
 
     fn peek_card_named(&self, url: &str, words: &str) -> Option<Card> {
         match self.link_target(url)? {
-            LinkTarget::Web(web) => {
-                let words = rules::page_peek(&web, words);
-                Some(Card::Page {
-                    title: words.title,
-                    detail: words.detail,
-                })
-            }
+            LinkTarget::Web(web) => Some(self.page_card(&web, words)),
             LinkTarget::File(_) if self.summary.is_remote() => None,
             LinkTarget::File(None) => None,
             LinkTarget::File(Some(file)) => {
@@ -1453,7 +1506,11 @@ pub(crate) fn peek_overlay(pane: &ThreadPane, cx: &App) -> Option<AnyElement> {
             .and_then(|h| h.card.clone().map(|c| (c, h.spot)))
     })?;
     let card = match card {
-        Card::Page { title, detail } => crate::chips::words_card(&title, &detail, cx),
+        Card::Page {
+            title,
+            detail,
+            footer,
+        } => crate::chips::words_card_saying(&title, &detail, &footer, cx),
         Card::File { words, picture } => file_card(&words, &picture, cx),
     };
     // 4 under the link's line, lined up with it, or 4 over the line when

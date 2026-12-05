@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
-import { handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
+import { EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
 import { END_TURN_TOOL } from '../../src/needs.ts';
 import { SERVER_NAME } from '../../src/threadbear-mcp.ts';
 import { ClaudeNormalizer, fileContext } from '../../src/adapters/claude/normalize.ts';
@@ -591,10 +591,21 @@ test('a card with answers to pick from gets the plain-card note, unless it opens
   // Lettered mockups in a show_options review are fine as they are.
   assert.ok(!wantsPlainCard([{ action: 'Which thumbnail?', options: ['A: glitch', 'B: scanner'], links: [{ title: 'Compare them', url: 'review:abc-123' }] }]));
   assert.ok(wantsPlainCard([{ action: 'Which design?', options: ['B: thin machine'], links: [{ title: 'Read the assessment', url: '/Users/x/assessment.md' }] }]));
+  // Done cards with non-empty `next` rows also get the plain-card check.
+  assert.ok(wantsPlainCard([], ['Tune Quiet inbox for scorecards']));
+  assert.ok(!wantsPlainCard([], []));
+  assert.ok(!wantsPlainCard([], ['   ', '']));
+  assert.ok(!wantsPlainCard([{ action: 'Done?' }], ['Stray next']), 'non-empty asks takes precedence');
   const note = plainCardNudge();
   assert.ok(note.startsWith(PLAIN_CARD_NUDGE));
   assert.match(note, /call end_turn again as it was/);
   assert.match(note, /once a turn/);
+  const nextNote = plainCardNudge('next');
+  assert.ok(nextNote.startsWith(PLAIN_CARD_NUDGE));
+  assert.match(nextNote, /follow-up rows/);
+  assert.match(nextNote, /reply doesn't explain/);
+  assert.match(nextNote, /call end_turn again as it was/);
+  assert.match(nextNote, /once a turn/);
   for (const provider of ['claude', 'codex'] as const)
     for (const [bullets, oneReply] of [[true, false], [false, false], [false, true]] as const)
       assert.doesNotMatch(endTurnDescription(provider, bullets, oneReply), /read this card as the user will/, 'not standing context');
@@ -796,10 +807,120 @@ test('unansweredItems: cards Mike saw, less what he answered by card, words or a
   assert.deepEqual(unansweredItems([...events, said('x', { answers: [{ action: 'Send it to the list now?', answer: 'Wait' }] })], ['Email Peter the link']), []);
 });
 
-test('plainCardNudged recognizes Antigravity-prefixed tool errors too', () => {
-  const events = [
-    { seq: 1, ts: '2026-11-26T00:00:00.000Z', threadId: 't', type: 'turn.started' as const, turnId: 'turn-1' },
-    { seq: 2, ts: '2026-11-26T00:00:01.000Z', threadId: 't', type: 'tool.result' as const, itemId: 'c1', ok: false, text: `Encountered error in step execution: ${plainCardNudge()}`, truncated: false, images: [] },
+test('unansweredItems: items an earlier project-step note listed before a Done turn are dropped unless raised again', () => {
+  let seq = 0;
+  const ev = (body: Record<string, unknown>) => ({ seq: ++seq, ts: '', threadId: 't', turnId: 'x', ...body }) as unknown as PersistedEvent;
+  const started = () => ev({ type: 'turn.started' });
+  const asks = (list: { action: string }[]) => ev({ type: 'turn.completed', outcome: 'completed', durationMs: 1, needs: 'you', asks: list });
+  const done = (next: string[] = []) => ev({ type: 'turn.completed', outcome: 'completed', durationMs: 1, needs: 'nothing', next });
+  const note = (open: string[], prefix = '') => ev({ type: 'tool.result', itemId: `n${seq}`, ok: false, text: `${prefix}${projectStepNudge([{ title: 'Home', state: 'Plugs' }], open)}`, truncated: false, images: [] });
+
+  // Turn 1 asks a question; Mike replies in other words ("Microwave").
+  const base = [
+    started(),
+    asks([{ action: 'What should the new plug be called?' }, { action: 'Check "Plug" wiring' }]),
+    ev({ type: 'user.message', text: 'Microwave', images: [] }),
   ];
-  assert.equal(plainCardNudged(events), true);
+
+  // Turn 2 gets the note, heeds it by asking instead of saying Done: still open.
+  const heeded = [...base, started(), note(['What should the new plug be called?']), asks([{ action: 'Pick a room' }])];
+  assert.deepEqual(unansweredItems(heeded), ['What should the new plug be called?', 'Check "Plug" wiring', 'Pick a room']);
+
+  // Turn 2 gets the note, heeds it by snoozing instead of plain Done: still open.
+  const snoozed = [
+    ...base,
+    started(),
+    note(['What should the new plug be called?']),
+    ev({ type: 'tool.call', itemId: 's1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', snooze: '2h' } }),
+    ev({ type: 'tool.result', itemId: 's1', ok: true, text: 'Noted.', truncated: false, images: [] }),
+    done(),
+  ];
+  assert.deepEqual(unansweredItems(snoozed), ['What should the new plug be called?', 'Check "Plug" wiring']);
+
+  const acceptDone = (input: Record<string, unknown> = { needs: 'nothing' }) => {
+    const id = `d${seq}`;
+    return [
+      ev({ type: 'tool.call', itemId: id, name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input }),
+      ev({ type: 'tool.result', itemId: id, ok: true, text: 'Noted.', truncated: false, images: [] }),
+    ];
+  };
+
+  // Turn 2 gets the note, then archives: left alone like a snooze, so still open.
+  const archived = [...base, started(), note(['What should the new plug be called?']), ...acceptDone({ needs: 'nothing', archive: true }), done()];
+  assert.deepEqual(unansweredItems(archived), ['What should the new plug be called?', 'Check "Plug" wiring']);
+
+  // Turn 2 gets the note and stops without an accepted second Done call: still open.
+  const refusedOnly = [...base, started(), note(['What should the new plug be called?']), done()];
+  assert.deepEqual(unansweredItems(refusedOnly), ['What should the new plug be called?', 'Check "Plug" wiring']);
+
+  // Turn 2 gets the note (including Antigravity's error prefix) and still says Done: dropped,
+  // while items not listed in that note stay open.
+  const settled = [...base, started(), note(['What should the new plug be called?'], 'Encountered error in step execution: '), ...acceptDone(), done()];
+  assert.deepEqual(unansweredItems(settled), ['Check "Plug" wiring']);
+
+  // If the same item is asked again in a later turn, it is open again.
+  const raisedAgain = [...settled, started(), asks([{ action: 'What should the new plug be called?' }])];
+  assert.deepEqual(unansweredItems(raisedAgain), ['Check "Plug" wiring', 'What should the new plug be called?']);
+
+  // A project state mentioning an item in quotes doesn't count as listing it in the earlier-items clause.
+  const inStateOnly = [
+    ...base,
+    started(),
+    ev({ type: 'tool.result', itemId: 'p1', ok: false, text: projectStepNudge([{ title: 'Home', state: 'Decide "What should the new plug be called?"' }], []), truncated: false, images: [] }),
+    ...acceptDone(),
+    done(),
+  ];
+  assert.deepEqual(unansweredItems(inStateOnly), ['What should the new plug be called?', 'Check "Plug" wiring']);
+
+  // A rewound Done turn doesn't settle items.
+  const rewoundEvents = [...settled];
+  const fromSeq = base.at(-1)!.seq + 1;
+  const toSeq = rewoundEvents.at(-1)!.seq;
+  rewoundEvents.push(ev({ type: 'thread.rewound', fromSeq, toSeq, files: {} }));
+  assert.deepEqual(unansweredItems(rewoundEvents), ['What should the new plug be called?', 'Check "Plug" wiring']);
+});
+
+// A card that asks for a pick from words and promises the picture after it.
+// The three real cards, and the reply line from a fourth thread, each of which
+// Mike answered with "show me some examples" or "preview them all" (3 Dec 2026).
+test('a card that puts the picture off until they pick gets the sketch-first note', () => {
+  assert.ok(defersPicture([{ action: 'Hibernate menu: how should "or wake when my inbox empties" fit in, so I can mock it up?', options: ['Tick box at bottom', 'Hold Option key', 'Separate item', 'Side menu, as asked'] }]));
+  assert.ok(defersPicture([{ action: `On the docs' page 3 ("The rules"), how should the defineMachine code change as you scroll? I'll build a working preview of your pick.`, options: ['Build it up', 'Highlight each part', 'Chalk notes'] }]));
+  assert.ok(defersPicture([{ action: "Which title and thumbnail directions for the Let's Build It video should I mock up?", options: ['1 and 2', 'All four'], optionNotes: ['I mock up "how it works" and "16 cents" as real thumbnails for you to compare', 'I mock up all four directions, rough, and polish the one you pick'] }]));
+  assert.ok(defersPicture([{ action: 'Which way for the Mark up button?', why: "Once you pick, I'll mock up the button and the chip before writing any code.", options: ['Own panel', 'Add-on'] }]));
+  assert.ok(defersPicture([{ action: 'Shall I mock them up so you can see them side by side?' }]), 'with no answers to pick from too');
+  assert.ok(defersPicture([{ action: 'Which layout?', options: ['Sidebar', 'Tabs'], optionNotes: ["I'll make a quick mockup of it first", 'I sketch it and show you'] }]));
+  assert.ok(defersPicture([{ action: 'Which layout for the settings page? I can put together two rough wireframes of whichever you like.', options: ['Groups', 'Search first'] }]));
+  // Shown already: the card opens the review.
+  assert.ok(!defersPicture([{ action: 'Which thumbnail should I mock up properly?', options: ['A', 'B'], links: [{ title: 'Compare them', url: 'review:abc-123' }] }]));
+  // Not pictures, or not put off.
+  assert.ok(!defersPicture([{ action: 'Deploy the preview to production?', options: ['Deploy it', 'Hold off'] }]));
+  assert.ok(!defersPicture([{ action: 'Which way for the sync tests?', options: ['Mock it', 'Real server'], optionNotes: ['I mock the API in the tests', 'I build a preview deploy and send you the link'] }]));
+  assert.ok(!defersPicture([{ action: 'Look at the mockups and say which to build.', links: [{ title: 'See the mockups', url: '/Users/x/mockups.html' }] }]));
+  assert.ok(!defersPicture([{ action: 'Is the sketch in my reply what you meant?', options: ['Yes', 'No'] }]));
+  assert.ok(!defersPicture([]));
+  const note = plainCardNudge('sketch');
+  assert.ok(note.startsWith(PLAIN_CARD_NUDGE), 'one card note a turn, whichever it is');
+  assert.match(note, /show_options/);
+  assert.match(note, /call end_turn again as it was/);
+  assert.match(note, /once a turn/);
+  assert.match(plainCardNudge(), /judge by eye/);
+});
+
+test('plainCardNudged recognizes Antigravity-prefixed tool errors too', () => {
+  for (const kind of ['asks', 'next'] as const) {
+    const events = [
+      { seq: 1, ts: '2026-11-26T00:00:00.000Z', threadId: 't', type: 'turn.started' as const, turnId: 'turn-1' },
+      { seq: 2, ts: '2026-11-26T00:00:01.000Z', threadId: 't', type: 'tool.result' as const, itemId: 'c1', ok: false, text: `Encountered error in step execution: ${plainCardNudge(kind)}`, truncated: false, images: [] },
+    ];
+    assert.equal(plainCardNudged(events), true, kind);
+  }
+});
+
+test('oneReplyAlreadyWritten tells the agent to answer "Done." if nudged for no visible output', () => {
+  for (const needsYou of [false, true]) {
+    const text = oneReplyAlreadyWritten(needsYou);
+    assert.ok(text.includes(EMPTY_STOP_NOTE), text);
+    assert.equal(endTurnMessageStands({ ok: true, text }), true);
+  }
 });

@@ -86,6 +86,11 @@ export const Search = () => (
     <path d="m10.4 10.4 3.8 3.8" />
   </svg>
 );
+export const Plus = () => (
+  <svg {...base}>
+    <path d="M8 3v10M3 8h10" />
+  </svg>
+);
 export const Close = () => (
   <svg {...base}>
     <path d="m4 4 8 8M12 4l-8 8" />
@@ -156,6 +161,13 @@ export const Clock = () => (
   <svg {...base}>
     <circle cx="8" cy="8" r="6" />
     <path d="M8 4.5V8l2.5 1.5" />
+  </svg>
+);
+// Another thread's message: an arrow turning down and right, as the Mac's
+// arrow.turn.down.right.
+export const TurnDownRight = () => (
+  <svg {...base}>
+    <path d="M3.5 2.5v5a2.5 2.5 0 0 0 2.5 2.5h7M10 7l3 3-3 3" />
   </svg>
 );
 export const Stack = () => (
@@ -235,5 +247,36 @@ export const Circle = () => (
 export const Clipboard = () => (
   <svg {...base}>
     <path d="M5.5 2.5H3.5v12h9v-12h-2M6 1.5h4v2H6zM6 7h4.5M6 9.5h4.5M6 12h4.5" />
+  </svg>
+);
+// The review board's tools and its button in a thread's header
+// (SF Symbols' highlighter, mappin, rectangle.on.rectangle).
+export const Highlighter = () => (
+  <svg {...base}>
+    <path d="m9.5 2.5 4 4-5.5 5.5H5.5V9.5zM5.5 12 3.5 14H2l.5-2.5M8 4l4 4" />
+  </svg>
+);
+export const Pin = () => (
+  <svg {...base}>
+    <circle cx="8" cy="5.5" r="3" />
+    <path d="M8 8.5v6" />
+  </svg>
+);
+export const Boards = () => (
+  <svg {...base}>
+    <rect x="4.5" y="2" width="9.5" height="8" rx="1.5" />
+    <path d="M2 5.5v7.5c0 .6.4 1 1 1h8" />
+  </svg>
+);
+export const StopFill = () => (
+  <svg {...base} fill="currentColor" stroke="none">
+    <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
+  </svg>
+);
+export const Note = () => (
+  <svg {...base}>
+    <path d="M6 12V3l7-1.5v9" />
+    <circle cx="4.5" cy="12" r="1.6" />
+    <circle cx="11.5" cy="10.5" r="1.6" />
   </svg>
 );

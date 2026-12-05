@@ -16,7 +16,7 @@ export default {
   worktree: {
     // Run in the new worktree before the first turn. Optional. One
     // script in the repo and plain words, as it runs by itself
-    // (docs/protocol/trust.md, "Trusting a folder's patches").
+    // (docs/protocol/trust.md, "Trusting a repo's patches").
     setup: "./scripts/setup.sh",
     // Run by `tb land` before main moves. Optional; a failure stops it.
     check: "./check.sh --quick",
@@ -59,7 +59,7 @@ for a folder inside an opted-in repo:
    It's the worktree's own copy of the patch that's read, and only when
    that copy (with the scripts it names, as they are in the worktree) is
    trusted; otherwise a note says the setup was skipped (docs/protocol/trust.md,
-   "Trusting a folder's patches").
+   "Trusting a repo's patches").
 4. The record keeps `worktree: { repo, mainCheckout, path, branch, base }`
    (`base` is main's commit when it was made); the summary carries
    `worktree?: { branch, mainCheckout }` so the app can show it.
@@ -166,9 +166,39 @@ and the repo's rulesets let it write only `cloud/**` branches: `main`, other
 branches and tags are refused, so push work as `cloud/<topic>` and say so.
 
 The Land chip has an hour for waiting and checking; other command actions
-keep their usual ten-minute limit. In an agent tool with its own shorter
-command limit, run `tb land` in the background with the longest timeout and
-collect its result: landings waiting for the lock are checked together
+keep their usual ten-minute limit.
+
+### Landing from below Full access
+
+Threads below Full access (Claude's Ask, Auto and Plan modes run shells
+inside an OS sandbox; Codex's run in a read-only sandbox) cannot run a
+repo's landing check inside the sandbox (macOS Seatbelt forbids nested
+`sandbox-exec`, blocks `ps` and breaks `ditto --hfsCompression`), and must
+not silently trigger unsandboxed checks in the runner without the user's
+say-so. When `tb land` runs from such a thread in its own worktree, it runs
+a read-only preflight locally (clean tree, trailers, read-only conflict
+preview with `git merge-tree`, no `.threadbear/` patch changes), then calls
+`threads.land` with the exact commit SHA. Run `tb land` in the foreground
+there so the turn stays open while the approval card waits. The runner puts
+up a human-only Mac approval card (`noReview: true`) naming the branch,
+commit, commit subjects, changed files, the main checkout's trusted check
+command string (flagging if the branch modifies the check or setup script
+itself) and any `--allow-format` changes; branches that modify `.threadbear/`
+patch files are refused with a prompt to review and click Land or switch to
+Full access. Once the user allows it, the runner re-verifies that `HEAD`
+still equals that commit with a clean tree (and `refs/heads/main` has not
+moved) and runs `tb land --expect-commit <sha> --expect-base <mainSha>`
+outside the sandbox (alone, without stacking other queued landings,
+rebasing and running the check on the branch's tree inside a fresh
+fsck-verified standalone clone under `<home>/runner/land-check/` that the
+agent's sandbox cannot write and that is removed when the run ends). If a thread just switched to
+Full access mid-turn (whose Claude sandbox only opens on the next turn) or
+runs `tb land` inside a macOS sandbox without a runner, `tb land` fails
+fast instead of wasting time on sandbox-only test failures. In an agent tool with its own shorter
+command limit, run `tb land` in the background with a 2-hour timeout (7200000
+ms) and collect its result. On 28 Nov 2026 Gemini on OpenCode gave it 30
+minutes, which a landing waiting behind others outlasted, and OpenCode stopped
+it: landings waiting for the lock are checked together
 (below, "Landing together"), so expect up to two checks' wait. If it
 refuses, it says why and what to fix: commit your changes, sort out the
 conflicting files, fix the check, or wait for whoever has uncommitted
@@ -220,9 +250,10 @@ The runner, Convex and website tests (`runner.yml`), Android (`android.yml`)
 and the Xcode 26 builds (`xcode-26.yml`) are watched too since 19 Nov:
 `runner.yml` was red on Windows from 16 to 19 Nov, and as the daily release
 waits for every workflow to pass on one commit, none went out. And the
-TypeScript lint (`lint.yml`) since 22 Nov, and the repo guards
-(`guards.yml`) since 23 Nov. A workflow opts in with a line of its own in
-its file (the words are from when it held landings):
+TypeScript lint (`lint.yml`) since 22 Nov, the repo guards (`guards.yml`)
+since 23 Nov, and the box image (`box-image.yml`) since 1 Dec. A workflow
+opts in with a line of its own in its file (the words are from when it held
+landings):
 
 ```yaml
 # tb land: hold while red
@@ -499,13 +530,13 @@ So a failed check says what failed, and that alone is run on each landing:
   is nobody's failure: nothing is run alone or halved, the holder's
   `tb land` stops with the hosts' lines, and the rest go on in the line.
 - Main runs it first, with every step it names run whether or not
-  anything changed (`THREADBEAR_CHECK_ALL`, check.sh's `--all`: the Swift
-  steps never run on main with nothing changed, and a skip is no pass).
+  anything changed (`THREADBEAR_CHECK_ALL`, check.sh's `--all`: the iPhone
+  kit and deploy tests never run on main with nothing changed, and a skip is no pass).
   Only the steps main passes are run on the landings; one main fails by
   itself blames nobody, and when main passes none of them, or skipped
   one anyway, the group is halved as before. Each landing's own run is as
   check.sh would make it, so a step that runs only for what it changed
-  (the Swift mock tests for the mock) runs only on the landings that
+  (the iPhone kit's tests for `ios/`) runs only on the landings that
   change it, and passes on the rest.
 - A fix (`--despite-red`) in the group, or as the holder, is looked for
   the same way: what main fails by itself is never blamed on anyone, and
@@ -574,7 +605,9 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   a toolchain, and a pass isn't recorded under a version that couldn't be
   read). The TypeScript checks and lint read every code file, as
   tsc follows imports out of runner/ and lint's type-aware rules read what
-  a file imports.
+  a file imports. `desktop format`, `desktop lint` and the desktop check/build
+  steps key only on Rust and built-in assets (not `runner/src/`), while
+  `desktop core tests` keys on `mock-runner/*.mjs`'s actual closure.
 - A test file's key holds its imports, followed all the way, and what the
   code it reaches reads at run time: a folder or file beside it
   (`path.join(import.meta.dirname, 'experiments')`), a script it starts
@@ -584,8 +617,10 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   (`path.join(ROOT, 'docs', 'protocol')`), the folders a test goes through
   by name, bare names in a script's loop, and the names in data a test
   reads (AGENTS.md's). A test that runs a command in the checkout itself
-  (`git grep` with `cwd: REPO`) reads everything. Comment lines, and
-  another test file named, don't count. Every key also holds the runner's
+  (`git grep` with `cwd: REPO`) reads everything, except literal `git`
+  `ls-files`/`ls-tree`/`grep` calls scoped to specific literal pathspecs after
+  `--`, which depend only on those paths. Comment lines, fixture strings, and
+  another test file named don't count. Every key also holds the runner's
   packages and lockfile, the test helpers every file loads, git's and npm's
   settings files, check.sh and check-cache.mjs: changing the check reruns
   everything. `import type` doesn't count: Node strips it, and the
@@ -627,13 +662,16 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
 - Beside them, `test-times` holds how long each runner unit test file took
   last, and the next run starts the longest first (`node --test` starts
   them by name, and a long file late in the alphabet held the run up). A
-  file's time only orders the run: it never skips anything.
+  file's time only orders the run: it never skips anything. Before them
+  all go the files that failed last time (`test-times.failed`), until they
+  pass.
 
-The runner's code imports itself densely (a test file reaches about 280
-files on median), so a change to `runner/src` still reruns about two
-thirds of the test files, and one to `convex/` most of them. A change to
-desktop/, features/ or the site reruns a few dozen, mostly the tooling
-tests whose scripts name those folders. This took the place of
+A runner unit test file reaches about 248 files on median (down from ~592
+before `release.ts`/`restart.ts`/`patches.ts` false edges and `tmp.ts` /
+`worktrees-git.ts` helper splits), so a typical commit reruns ~35% of runner
+unit tests rather than ~72%, and `convex/` edits no longer invalidate `runner.ts`
+tests. A change to desktop/, features/ or the site reruns a few dozen, mostly
+the tooling tests whose scripts name those folders. This took the place of
 `runner/test/tooling-tests.mjs`, which left the slow tooling tests out of
 `--quick` when nothing they read changed: a pass record covers that, once
 each has passed with those files on that machine.
@@ -705,11 +743,24 @@ it again next time, a teardown should be safe to run twice.
 When a thread with a worktree is archived or deleted: if its branch is
 merged into main (or has no commits of its own), the worktree is removed
 (`git worktree remove`, `--force` only for untracked files) and the branch
-deleted. Its status is read again just before it's locked as a spare or
+deleted. A branch also counts as merged when every commit on it has an equal patch on
+main (`git cherry`, with no merge commits in between) or merging it into main
+would change no file: its commits landed under other ids (a `tb land` rebase,
+or another thread's cherry-pick or squash), even if main later edited the same
+files. Its status is read again just before it's locked as a spare or
 removed, and an edit made meanwhile puts it back on its branch, kept: on 21
 Nov one made after the first look would have gone into the spare, for the
 next thread's `reset --hard`, or out with the folder under `--force`. Otherwise both stay, with a `system.note` saying so and how to
-land or drop them. Unarchiving a thread whose worktree was removed starts
+land or drop them. Once a day (and 10 minutes after the runner starts),
+archived threads whose worktree stayed get the cleanup again, so one whose
+work has landed since goes. That sweep adds no note when a worktree still
+stays. When a worktree still stays two days after its thread was archived,
+the runner starts a cleanup thread that checks what each one holds, removes
+safe leftovers automatically (work already on main in another form,
+superseded, obsolete or abandoned) and archives itself, asking you only in
+plain words when a worktree holds genuine unlanded work. Each branch tip is
+checked once (`runner/worktree-question.json`), and nothing new starts
+while that thread is open. Unarchiving a thread whose worktree was removed starts
 its next turn in the main checkout, with a note.
 
 An archive's cleanup waits for the thread's turn-end hooks, which run in that
@@ -750,7 +801,8 @@ as an APFS clone, still rebuilt everything: 297 s), so every new worktree
 paid 5 to 10 minutes for its first app build, more with other threads
 compiling at once.
 
-So a patch can list its build caches:
+So a patch can list its build caches (these were the Swift app's, deleted on
+2 Dec 2026):
 
 ```ts
 worktree: { setup: "...", check: "...", keep: ["app/.build", "dock/.build"] },
@@ -787,12 +839,12 @@ With `keep`:
   again. Only while the folder is still the thread's own checkout, and only
   real folders inside it, never through a link; each is renamed aside right
   after that check, then deleted.
-- With the `buildCacheCleanup` experiment on (`runner/src/build-cache-cleanup.ts`),
-  an hourly sweep also clears git-ignored Cargo `CACHEDIR.TAG` build folders
-  (like `desktop/target`) not listed in `keep` from spare, kept-archived and
-  long-idle open worktrees (plus stale shared build caches under
-  `~/Library/Caches/Threadbear` and `~/.cache/threadbear-check/local-builds`),
-  and sweeps aggressively whenever free disk drops below 10 GiB.
+- An hourly sweep (`runner/src/build-cache-cleanup.ts`) also clears git-ignored
+  Cargo `CACHEDIR.TAG` build folders (like `desktop/target`) not listed in `keep`
+  from spare, kept-archived and long-idle open worktrees (plus stale shared build
+  caches under `~/Library/Caches/Threadbear` and
+  `~/.cache/threadbear-check/local-builds`), and sweeps aggressively whenever free
+  disk drops below 10 GiB.
 - The record keeps `keep`, and `spare: true` once it's set aside. What the
   record says of the worktree (held, cleanup owed, removed, handed on) is
   one state type in `runner/src/slot.ts`, with every write in its

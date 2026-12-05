@@ -2,7 +2,7 @@
 // sidebar (sidebar.tsx) beside a thread with each finished turn folded to
 // "Worked for 4m 12s" and its reply, and the agent's card of asks joined to
 // the composer. A shared thread (/s/<slug>) is share.tsx.
-import { Component, Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { Component, Fragment, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useMutation } from 'convex/react';
 import { useLiveQuery } from './live';
 import { InboxProvider, useInbox } from './inbox';
@@ -28,9 +28,14 @@ import { pastedOf } from './picture-chips';
 import { Rail } from './rail';
 // Loaded only when it's opened: the viewer's diagrams are most of its size.
 const MachinesPage = lazy(() => import('./machines'));
+// The design review board, loaded when one is opened.
+const ThreadReviews = lazy(() => import('./review-board'));
+import { OpenReview } from './review-open';
 import { NewThread, ProjectPage, ProjectsList, RunnerPage, RunnersList, ScheduledList, SchedulePage, UsageList, UsagePage } from './pages';
 import { duration, fold, gapLabel, isNote, splitTurns, type Item } from './turns';
-import { folderName, sender } from './format';
+import { folderName, scheduleCard, sender } from './format';
+import { foldedMessage } from './folded-message';
+import { FoldedLine } from './folded-line';
 import * as Icon from './icons';
 import { ReviewRow } from './review-row';
 import { reviewSeq, type LabReviewLedger } from './lab-review';
@@ -83,9 +88,13 @@ function SignIn({ expired }: { expired?: boolean }) {
       <h1>Threadbear</h1>
       {note ? <p>{note}</p> : null}
       <p>{expired ? 'This browser’s sign-in has expired or been revoked.' : 'This browser isn’t signed in yet.'}</p>
-      <p>On the Mac, open Threadbear, then Settings › Phone &amp; browser › Open signed in.</p>
+      <p className="signin-actions">
+        <a className="btn primary" href="threadbear://sign-in">
+          Sign in with Threadbear
+        </a>
+      </p>
       <p className="muted small">
-        It opens this site in your browser, signed in. From a terminal instead, in the repo: <code>npm run web:sign-in</code> (add <code>-- --qr</code> for a code to scan on another device).
+        Or open Threadbear on your Mac › Settings › Phone &amp; browser › Open signed in. From a terminal: <code>npm run web:sign-in</code>.
       </p>
     </main>
   );
@@ -195,6 +204,16 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   const list = useRef<HTMLDivElement>(null);
   const keepFromBottom = useRef<number | null>(null);
   const seen = useRef(false);
+  // The design review board over the page: a review's id, '' for the pending list.
+  const [reviewShown, setReviewShown] = useState<string>();
+  // The schedule's and other threads' messages opened from their folded line.
+  const [opened, setOpened] = useState<ReadonlySet<number>>(new Set());
+  const toggleOpen = (seq: number) =>
+    setOpened((was) => {
+      const next = new Set(was);
+      if (!next.delete(seq)) next.add(seq);
+      return next;
+    });
   const lastSeq = shown?.messages.at(-1)?.seq;
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'end' });
@@ -222,11 +241,19 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   }, [t?.title]);
 
   const rows = (shown?.messages ?? []) as PageMessage[];
-  const items = useMemo(() => fold(rows, t ? busy(t) : false), [rows, t?.status]);
+  const review = t?.review as LabReviewLedger | undefined;
   // Without the login notes, which only the fold places: everything else
   // here (links to steps, pictures, the review's place) is about what Mike
   // and the agent said and did.
   const messages = useMemo(() => rows.filter((m) => !isNote(m)), [rows]);
+  const keepTurn = !t
+    ? undefined
+    : t.status === 'error' || t.status === 'stopped' || t.status === 'waiting'
+      ? messages.at(-1)?.turn
+      : t.needs === 'you' || review?.findings.some((f) => f.outcome === 'left')
+        ? (t.cardTurn ?? messages.at(-1)?.turn)
+        : undefined;
+  const items = useMemo(() => fold(rows, t ? busy(t) : false, keepTurn), [rows, t?.status, keepTurn]);
   if (!shown || !t) return <div className="pad muted">Loading…</div>;
 
   // A live page (API 95) runs only in the Mac and iPhone apps' sealed views:
@@ -237,8 +264,10 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   const linkTo = (id: string) => threadPath(inbox?.find((r) => r.threadId.startsWith(id))?.threadId ?? id);
   const act = (c: Parameters<typeof update>[0]['change']) => void change.run(() => update({ token, threadId, change: c }), undefined);
   // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
-  const review = t.review as LabReviewLedger | undefined;
-  const reviewAt = review ? reviewSeq(messages, t.cardTurn) : undefined;
+  const reviewAt = review ? reviewSeq(messages, t.cardTurn, items) : undefined;
+  // The message the thread opened with sets it up, so it stays open where
+  // later schedules' and threads' messages fold (Model::opening_message).
+  const openingSeq = shown.hasMore ? undefined : messages.find((m) => m.role === 'user')?.seq;
 
   // The meta line under the last reply: how long its turn took and what the
   // thread has cost, as on the Mac.
@@ -287,6 +316,39 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         </div>
       );
     }
+    const folded = m.seq === openingSeq ? undefined : foldedMessage(m);
+    if (folded && !opened.has(m.seq)) {
+      return (
+        <Fragment key={m.seq}>
+        {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
+        <FoldedLine folded={folded} onOpen={() => toggleOpen(m.seq)} fullId={(id) => inbox?.find((r) => r.threadId.startsWith(id))?.threadId} />
+        </Fragment>
+      );
+    }
+    // Opened from its folded line, the card's top line folds it again.
+    const foldBack = folded ? () => toggleOpen(m.seq) : undefined;
+    // A schedule's message is a card with a clock, on the left, as the Mac and the phones draw it.
+    const card = scheduleCard(m);
+    if (card) {
+      return (
+        <Fragment key={m.seq}>
+        {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
+        <div className="msg schedule-card">
+          {foldBack ? (
+            <button type="button" className="schedule-card-head fold-back" onClick={foldBack} title="Fold to one line">
+              <Icon.Clock />
+              {card.label}
+              <Icon.ChevronDown />
+            </button>
+          ) : (
+            <div className="schedule-card-head"><Icon.Clock />{card.label}</div>
+          )}
+          {card.body ? <MessageText text={card.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : null}
+          <Pictures items={after.get(m.seq) ?? []} />
+        </div>
+        </Fragment>
+      );
+    }
     const from = sender(m);
     // Drafts he changed, sent on the end of his words: chips, not the raw fences.
     const edited = !from && m.role === 'user' ? splitEdited(m.text) : undefined;
@@ -295,7 +357,12 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
       <Fragment key={m.seq}>
       {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
       <div className={`msg ${m.role}`}>
-        {from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
+        {from && foldBack ? (
+          <button type="button" className="origin fold-back" onClick={foldBack} title="Fold to one line">
+            {from.who}
+            <Icon.ChevronDown />
+          </button>
+        ) : from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
         {m.plan && m.role === 'assistant' ? <PlanCard m={m} pictures={inText} rows={messages} threadPath={linkTo} button={buttonFor(m)} /> : from ? <MessageText text={from.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : edited && !shownText.trim() ? null : <MessageText text={shownText} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} pictureChips={m.role === 'user'} pasted={m.role === 'user' ? pastedOf(pictures, m.seq, shownText).byNumber : undefined} button={m.role === 'assistant' ? buttonFor(m) : undefined} />}
         {edited ? <EditedDrafts drafts={edited.drafts} /> : null}
         <Pictures items={[...(after.get(m.seq) ?? []), ...(m.role === 'user' ? pastedOf(pictures, m.seq, shownText).unplaced : [])]} />
@@ -305,6 +372,7 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   };
 
   return (
+    <OpenReview.Provider value={setReviewShown}>
     <article className="thread">
       <header className="thread-head">
         <button className="icon-btn back" onClick={() => go('/')} aria-label="Back to the threads" title="Back to the threads">
@@ -315,6 +383,12 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
           <span className="sep">/</span>
           <h1>{t.title || 'Untitled'}</h1>
         </div>
+        {(t.pendingReviews ?? 0) > 0 ? (
+          <button className="btn plain reviews-btn" onClick={() => setReviewShown('')} title="Read the pending design reviews and answer">
+            <Icon.Boards />
+            Reviews
+          </button>
+        ) : null}
         <ShareControl token={token} threadId={threadId} share={t.share} preview={previewOf(t.title, messages, pictures.filter((p) => !p.src?.startsWith('picture:')))} />
         <MoreMenu
           items={[
@@ -356,7 +430,13 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         <CommandNote command={change} sending />
         <Dock token={token} thread={t} lastSeq={lastSeq} onArchive={() => act({ archive: true })} archiving={change.busy} linkTo={linkTo} />
       </div>
+      {reviewShown !== undefined ? (
+        <Suspense fallback={<div className="rb"><div className="rb-wait center"><span className="spinner" /></div></div>}>
+          <ThreadReviews token={token} threadId={threadId} reviewId={reviewShown} onClose={() => setReviewShown(undefined)} />
+        </Suspense>
+      ) : null}
     </article>
+    </OpenReview.Provider>
   );
 }
 
@@ -403,6 +483,7 @@ type Draft = { text: string; picks: { card?: number; by: Record<number, number> 
 function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { token: string; thread: Row; lastSeq?: number; onArchive: () => void; archiving: boolean; linkTo: (id: string) => string }) {
   const send = useMutation(api.phone.send);
   const interrupt = useMutation(api.phone.interrupt);
+  const openReview = useContext(OpenReview);
   const [text, setText] = useState('');
   // Stop pressed: a spinner in its place, taking no more clicks, until the
   // turn is over (or STOP_HOLD_MS after its runner said done, as the iPhone
@@ -442,6 +523,13 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
   const stopLocked = stopCmd.busy || (carried > 0 && stopCmd.state.kind === 'idle');
   // Picks on the card of asks: ask index to choice index, for one card.
   const [picks, setPicks] = useState<Draft['picks']>({ by: {} });
+  const [pager, setPager] = useState<{ threadId?: string; card?: number; page: number }>({ page: 0 });
+  const pageTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(pageTimerRef.current), [t.threadId, t.asksSeq]);
+  // After a pick pages on by itself, focus goes to the new ask's first choice,
+  // so a keyboard or screen reader isn't left on a button that's gone.
+  const asksRef = useRef<HTMLElement>(null);
+  const focusPageRef = useRef(false);
   const [ticked, setTicked] = useState<Draft['ticked']>({ set: new Set() });
   // The composer keeps what's typed and picked until the backend has the
   // message, and gets it back if it fails later: its words above whatever
@@ -464,25 +552,37 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
   const holding = unqueued(sending.state);
   const asks = !busy(t) && !t.pendingApproval ? (t.asks ?? []) : [];
   const by = picks.card === t.asksSeq ? picks.by : {};
-  // A tall card of asks shows one at a time (ask-pager.ts, as the desktop
-  // does). The page belongs to one card, so a new card starts at the first.
-  const [pager, setPager] = useState<{ card?: number; page: number }>({ page: 0 });
   const paged = isPaged(asks);
-  const page = paged && pager.card === t.asksSeq ? Math.min(pager.page, asks.length - 1) : 0;
-  const pickAsk = (i: number, n: number) => {
-    const unpick = by[i] === n;
-    const now = { ...by, [i]: unpick ? -1 : n };
-    setPicks({ card: t.asksSeq, by: now });
-    if (!paged || unpick) return;
-    // Moves on to the next ask still waiting after a beat, so the tick shows
-    // first, and only if the page hasn't changed meanwhile (pick_answer).
-    const to = nextUnanswered(page, asks.length, now, false);
+  const sameCard = pager.threadId === t.threadId && pager.card === t.asksSeq;
+  const page = Math.min(sameCard ? pager.page : 0, Math.max(0, asks.length - 1));
+  const pickAsk = (index: number, choice: number) => {
+    clearTimeout(pageTimerRef.current);
+    const nextBy = { ...by, [index]: by[index] === choice ? -1 : choice };
+    setPicks({ card: t.asksSeq, by: nextBy });
+    if (!paged || nextBy[index]! < 0) return;
+    const to = nextUnanswered(index, asks.length, nextBy, false);
     if (to === null) return;
+    const threadKey = t.threadId;
     const card = t.asksSeq;
-    // A pager not yet moved on this card is on its first page.
-    setTimeout(() => setPager((cur) => ((cur.card === card ? cur.page : 0) === page ? { card, page: to } : cur)), 300);
+    pageTimerRef.current = setTimeout(
+      () =>
+        setPager((cur) => {
+          if ((cur.threadId === threadKey && cur.card === card ? cur.page : 0) !== page) return cur;
+          focusPageRef.current = true;
+          return { threadId: threadKey, card, page: to };
+        }),
+      300,
+    );
   };
-  const goPage = (p: number) => setPager({ card: t.asksSeq, page: p });
+  useEffect(() => {
+    if (!focusPageRef.current) return;
+    focusPageRef.current = false;
+    asksRef.current?.querySelector<HTMLElement>('.choices button')?.focus();
+  }, [page]);
+  const goPage = (p: number) => {
+    clearTimeout(pageTimerRef.current);
+    setPager({ threadId: t.threadId, card: t.asksSeq, page: p });
+  };
   // Waiting on its own work isn't done, as on the Mac (19 Nov: a thread
   // waiting for CI before it could land said Done and was archived).
   const finished = !busy(t) && !t.needsYou && !t.pendingApproval && !asks.length && !t.archivedAt && !t.working && !stillWorking(t);
@@ -503,18 +603,18 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
   const card = t.pendingApproval ? (
     <ApprovalCard key={t.pendingApproval.approvalId} token={token} threadId={t.threadId} approval={t.pendingApproval} />
   ) : asks.length ? (
-    <section className="card">
+    <section className="card" ref={asksRef}>
       <h2>
         ✋ {asks.length === 1 ? 'Decision needed' : 'Decisions needed'}
         {paged ? (
           <span className="pager">
-            <button className="btn plain" disabled={page === 0} onClick={() => goPage(page - 1)} aria-label="Previous ask" title="Previous ask">
+            <button type="button" className="btn plain" disabled={page === 0} onClick={() => goPage(page - 1)} aria-label="Previous ask" title="Previous ask">
               ‹
             </button>
-            <span className="of">
+            <span className="of" aria-live="polite">
               {page + 1} of {asks.length}
             </span>
-            <button className="btn plain" disabled={page === asks.length - 1} onClick={() => goPage(page + 1)} aria-label="Next ask" title="Next ask">
+            <button type="button" className="btn plain" disabled={page === asks.length - 1} onClick={() => goPage(page + 1)} aria-label="Next ask" title="Next ask">
               ›
             </button>
           </span>
@@ -547,11 +647,11 @@ function Dock({ token, thread: t, lastSeq, onArchive, archiving, linkTo }: { tok
                   >
                     {l.title}
                   </a>
-                ) : /^review:/i.test(l.url) ? (
-                  // A show_options review in this thread: its window is on the Mac.
-                  <span key={l.url} className="btn inert-link" title="This review opens in Threadbear on your Mac or iPhone">
-                    {l.title} (on your Mac or iPhone)
-                  </span>
+                ) : /^review:/i.test(l.url) && openReview ? (
+                  // A show_options review in this thread: its board opens over the page.
+                  <button key={l.url} className="btn primary" onClick={() => openReview(l.url.slice(7).trim())} title="Open the design review">
+                    {l.title}
+                  </button>
                 ) : (
                   <OutLink key={l.url} className="btn primary" href={l.url}>
                     {l.title} ↗
@@ -737,6 +837,7 @@ function ApprovalCard({ token, threadId, approval }: { token: string; threadId: 
     return (
       <section className="card">
         <h2>{approval.title || approval.name}</h2>
+        {approval.reason ? <p className="muted">{approval.reason}</p> : null}
         {approval.inputSummary ? <pre className="approval-input">{approval.inputSummary}</pre> : null}
         <div className="ask-links">
           {approval.options.map((o) => (

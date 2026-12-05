@@ -1,9 +1,10 @@
 //! A project's coordinator and its work, read from `coordinators.*`.
 //! Project prose stays in `projects`; these records only link its conversation
 //! and the tasks whose helper results the coordinator checks.
-use crate::inbox::{Section, ThreadSummary};
 use serde_json::Value;
 use std::sync::Arc;
+
+pub mod tasks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -172,6 +173,7 @@ pub struct Coordinator {
     pub interests: Vec<String>,
     pub tasks: Vec<Task>,
     pub loops: Vec<Loop>,
+    pub task_board: Option<Arc<tasks::TaskBoard>>,
     pub updated_at: String,
 }
 
@@ -224,6 +226,7 @@ impl Coordinator {
                 .flatten()
                 .filter_map(Loop::decode)
                 .collect(),
+            task_board: tasks::TaskBoard::decode(&v["taskBoard"]).map(Arc::new),
             updated_at: v["updatedAt"].as_str().unwrap_or("").to_owned(),
         })
     }
@@ -295,66 +298,6 @@ pub fn note_sections(notes: &str) -> Vec<(Option<String>, String)> {
         .collect()
 }
 
-/// Coordinators sit below Starred by default. Their ordinary thread is
-/// removed from every other section exactly once, except after archiving.
-pub fn sections(
-    mut sections: Vec<Section<Arc<ThreadSummary>>>,
-    coordinators: &[Coordinator],
-) -> Vec<Section<Arc<ThreadSummary>>> {
-    let mut rows = Vec::new();
-    for coordinator in coordinators {
-        for section in &mut sections {
-            if section.key == "archived" {
-                continue;
-            }
-            if let Some(index) = section
-                .rows
-                .iter()
-                .position(|t| t.id == coordinator.thread_id)
-            {
-                rows.push(section.rows.remove(index));
-                break;
-            }
-        }
-    }
-    // Another runner sends the optional summary hint, not its local registry.
-    // Take those rows too, in a stable order independent of their last event.
-    let mut remote = Vec::new();
-    for section in &mut sections {
-        if section.key == "archived" {
-            continue;
-        }
-        let mut ordinary = Vec::new();
-        for row in std::mem::take(&mut section.rows) {
-            if row.is_coordinator() {
-                remote.push(row);
-            } else {
-                ordinary.push(row);
-            }
-        }
-        section.rows = ordinary;
-    }
-    remote.sort_by(|a, b| {
-        a.coordinator_project_id
-            .cmp(&b.coordinator_project_id)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    rows.extend(remote);
-    sections.retain(|s| !s.rows.is_empty() || s.key == "inbox");
-    if !rows.is_empty() {
-        let at = usize::from(sections.first().is_some_and(|s| s.key == "starred"));
-        sections.insert(
-            at,
-            Section {
-                key: "coordinators",
-                title: "Coordinators",
-                rows,
-            },
-        );
-    }
-    sections
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,39 +312,6 @@ mod tests {
         ] {
             assert!(Coordinator::decode(&v).is_none());
         }
-    }
-
-    #[test]
-    fn metadata_keeps_remote_coordinators_pinned_without_a_registry() {
-        let remote = Arc::new(ThreadSummary {
-            id: "remote".into(),
-            coordinator_project_id: Some("p_remote".into()),
-            ..Default::default()
-        });
-        let ordinary = Arc::new(ThreadSummary {
-            id: "ordinary".into(),
-            ..Default::default()
-        });
-        let result = sections(
-            vec![Section {
-                key: "inbox",
-                title: "Inbox",
-                rows: vec![ordinary, remote.clone()],
-            }],
-            &[],
-        );
-        assert_eq!(result[0].key, "coordinators");
-        assert_eq!(result[0].rows[0].id, "remote");
-        assert_eq!(result[1].rows[0].id, "ordinary");
-        let result = sections(
-            vec![Section {
-                key: "archived",
-                title: "Archived",
-                rows: vec![remote],
-            }],
-            &[],
-        );
-        assert_eq!(result[0].key, "archived");
     }
 
     #[test]
@@ -425,51 +335,6 @@ mod tests {
         .unwrap();
         assert!(done.tasks[0].finished());
         assert_eq!(done.tasks[0].status_label(), "Done");
-    }
-
-    #[test]
-    fn coordinator_moves_once_below_starred_and_archived_stays_put() {
-        let c =
-            Coordinator::decode(&json!({"projectId":"p","threadId":"t","state":"paused"})).unwrap();
-        let starred = Arc::new(ThreadSummary {
-            id: "s".to_owned(),
-            starred_at: Some("2026-11-06T09:00:00Z".to_owned()),
-            ..Default::default()
-        });
-        let thread = Arc::new(ThreadSummary {
-            id: "t".to_owned(),
-            ..Default::default()
-        });
-        let result = sections(
-            vec![
-                Section {
-                    key: "starred",
-                    title: "Starred",
-                    rows: vec![starred],
-                },
-                Section {
-                    key: "inbox",
-                    title: "Inbox",
-                    rows: vec![thread.clone()],
-                },
-            ],
-            std::slice::from_ref(&c),
-        );
-        assert_eq!(
-            result.iter().map(|s| s.key).collect::<Vec<_>>(),
-            ["starred", "coordinators", "inbox"]
-        );
-        assert_eq!(result[1].rows.len(), 1);
-        assert!(result[2].rows.is_empty());
-        let result = sections(
-            vec![Section {
-                key: "archived",
-                title: "Archived",
-                rows: vec![thread],
-            }],
-            &[c],
-        );
-        assert_eq!(result[0].key, "archived");
     }
 
     #[test]

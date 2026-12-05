@@ -4,15 +4,14 @@ import path from 'node:path';
 import { extraUpdatesFrom, type ExtraUpdate } from './updates/extra.ts';
 import crypto from 'node:crypto';
 import { atomicWriteFileSync } from './fsutil.ts';
+import { parseClaudeLogins, type ClaudeLogin } from './claude-logins.ts';
 import { RELEASE } from './release.ts';
 import { gatewayBase, gatewayUrlFrom } from './connectors.ts';
 import type { MailWatchSettings } from './mail-watch.ts';
 import type { ArchiveSettings } from './agent-archive.ts';
-import { credentialUrlProblem } from './secure-url.ts';
+import { credentialUrlProblem, websiteUrl } from './secure-url.ts';
 import { reviewerLists, type LabReviewer } from './lab-reviewers.ts';
-import { findGatewayClient } from './notion-tasks.ts';
-import { onPath } from './adapters/acp/agents.ts';
-import { dataDirFor, exeName, logFileFor } from './platform.ts';
+import { dataDirFor, exeName, logFileFor, onPath } from './platform.ts';
 import { PROVIDER_INFO } from './providers.ts';
 import { CLI_POLICIES, isEffortLevel, isProvider, type CliPolicy, type EffortLevel, type PermissionMode, type Provider } from './protocol.ts';
 
@@ -123,10 +122,9 @@ export type Config = {
   // the only way to drop it once its plan has lapsed, rather than have its
   // Usage row (and its sign-in warning dot) sit there for good.
   hiddenLogins?: string[];
-  // Existing CLAUDE_CONFIG_DIR folders registered as Claude logins (runner.json
-  // claudeLogins, behind the claudeLogins experiment). `dir` is kept exactly
-  // as written, tilde expanded: Claude Code's Keychain item is named from it.
-  claudeLogins?: { id: string; dir: string }[];
+  // Claude config folders runner.json lists as logins of their own
+  // (claude-logins.ts), each dir as written.
+  claudeLogins?: ClaudeLogin[];
   poolFolders?: Record<string, string[]>;
   // The folders runner.json's `sandbox` named, from the sandboxed-threads
   // experiment Threadbear no longer has (taken out 16 Nov 2026). A thread
@@ -183,16 +181,12 @@ export type Config = {
   // THREADBEAR_SYNC=off turns it off for tests and dev runners.
   // urlRefused: why the configured url isn't used (plain http off this
   // Mac, secure-url.ts), so sync is off and tb status says why.
-  sync: { enabled: boolean; url?: string; urlRefused?: string; site?: string; name?: string; runnerId?: string; icon?: string; pastedPictures?: boolean; full?: boolean; usageWarning?: boolean };
+  sync: { enabled: boolean; url?: string; urlRefused?: string; site?: string; siteRefused?: string; name?: string; runnerId?: string; icon?: string; pastedPictures?: boolean; full?: boolean; usageWarning?: boolean };
   // The silent on-device secret check (src/secret-check.ts): off unless asked.
   secretCheck?: boolean;
   // Mike's Connectors gateway's base URL (connectors.ts), for the app's
   // Connectors panel. Unset means there's none to watch.
   connectorsUrl?: string;
-  // The same gateway's MCP endpoint and the command that prints its
-  // Authorization header, for reading projects' Notion boards
-  // (notion-tasks.ts). Only with connectorsUrl.
-  connectorsClient?: { mcpUrl: string; headersHelper: string };
   // Why a configured gateway URL isn't used (plain http off this Mac,
   // secure-url.ts): the Connectors panel's off state and the log say it.
   connectorsRefused?: string;
@@ -265,6 +259,10 @@ export type RunnerJson = {
   // spareWeek: false stops the runner starting a thread by itself when a
   // login's week is about to go unused (spare-week.ts). On when absent.
   spareWeek?: boolean;
+  // quietInbox: true lets a strong model quietly archive your own finished
+  // threads when you didn't need to read the reply (runner/inbox-guess.ts).
+  // Off unless true.
+  quietInbox?: boolean;
   // bringIn: how often a fork's runner starts a thread to bring in Mike's
   // releases (bring-in.ts): every so many days, 'important' or 'off'.
   // checkup: false stops that thread offering Mike a check-up (checkup.ts).
@@ -287,14 +285,18 @@ export type RunnerJson = {
   experiments?: Record<string, boolean>;
   // The gateway, when it isn't the `connectors` MCP server in
   // ~/.claude.json; url "" or enabled: false turns the panel's polling off.
-  connectors?: { url?: string; enabled?: boolean; headersHelper?: string };
-  // The email watcher (experiment mailWatch, mail-watch.ts): the command
-  // that prints new emails, how often, when the pile comes, and the
-  // decisions it may act on.
+  connectors?: { url?: string; enabled?: boolean };
+  // The email watcher (mail-watch.ts): the command that prints new emails,
+  // whether it's enabled, how often, when the pile comes, and the decisions
+  // it may act on.
   mailWatch?: MailWatchSettings;
   // Agent Archive through Threadbear (agent-archive.ts): its repo and the machines its sync is pushed to.
   archive?: ArchiveSettings;
-  // Recipes (experiment recipes, recipes.ts): where the user's own recipes
+  // The memory vault (experiment memoryVault, memory-vault.ts): renamed
+  // repos, old path to new ({"~/dev/old-name": "~/dev/new-name"}), whose
+  // memory under the old name is merged into the new one's.
+  memoryVaultAliases?: Record<string, string>;
+  // Recipes (recipes.ts): where the user's own recipes
   // and set-up recipes' working files go. Default ~/ThreadbearThreads/recipes.
   recipes?: { folder?: string };
 };
@@ -320,44 +322,6 @@ export function expandHome(p: string, userHome = os.homedir()): string {
   if (p === '~') return userHome;
   if (p.startsWith('~/') || (path.sep === '\\' && p.startsWith('~\\'))) return path.join(userHome, p.slice(2));
   return p;
-}
-
-// runner.json claudeLogins: folders to run Claude in as their own login. The
-// dir is only tilde-expanded, as a string: Claude Code names its macOS
-// Keychain item from a hash of CLAUDE_CONFIG_DIR, so any other change to the
-// string (a trailing slash, normalizing) reads as signed out.
-export function parseClaudeLogins(raw: unknown, userHome: string): { logins: { id: string; dir: string }[]; errors: string[] } {
-  const logins: { id: string; dir: string }[] = [];
-  const errors: string[] = [];
-  if (raw === undefined || raw === null) return { logins, errors };
-  if (!Array.isArray(raw)) return { logins, errors: ['must be a list'] };
-  const seen = new Set<string>();
-  const seenDirs = new Set<string>();
-  for (const entry of raw) {
-    const e = entry as { id?: unknown; dir?: unknown } | null;
-    if (!e || typeof e !== 'object' || Array.isArray(e) || typeof e.dir !== 'string' || e.dir === '') {
-      errors.push(`${JSON.stringify(entry)} needs an object with a "dir" folder`);
-      continue;
-    }
-    const dir = e.dir === '~' ? userHome : e.dir.startsWith('~/') ? userHome + '/' + e.dir.slice(2) : e.dir;
-    const given = typeof e.id === 'string' && e.id !== '' ? e.id : undefined;
-    const id = given ?? path.basename(dir).replace(/^\./, '');
-    const where = `${id} (${dir})`;
-    if (!dir.startsWith('/') && !path.win32.isAbsolute(dir)) errors.push(`${where}: dir must be an absolute path or start with ~/`);
-    else if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) errors.push(`${where}: id must be letters, digits, dots, dashes or underscores, starting with a letter or digit`);
-    else if (id === 'claude-main' || id === 'codex-main' || /^(claude|codex)-\d+$/.test(id)) errors.push(`${where}: id clashes with a built-in login, pick another`);
-    else if (seen.has(id)) errors.push(`${where}: id is already used by an earlier entry`);
-    // Compared resolved, so `~/.claude/` is caught too; the dir kept is still the one written.
-    else if (path.resolve(dir) === path.resolve(userHome, '.claude')) errors.push(`${where}: ~/.claude is already claude-main; setting CLAUDE_CONFIG_DIR to it would sign it out, so use claude-main`);
-    else if (path.resolve(dir) === path.resolve(userHome)) errors.push(`${where}: dir is your home folder; Claude would write its config straight into it`);
-    else if (seenDirs.has(path.resolve(dir))) errors.push(`${where}: dir is already listed by an earlier entry`);
-    else {
-      seen.add(id);
-      seenDirs.add(path.resolve(dir));
-      logins.push({ id, dir });
-    }
-  }
-  return { logins, errors };
 }
 
 // Claude Code's native install (~/.local/bin/claude) first, then a claude on
@@ -573,7 +537,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnl
       Array.isArray(json.hiddenLogins) ? json.hiddenLogins.filter((x): x is string => typeof x === 'string' && x !== '') : [],
     ),
     ...((c) => {
-      for (const e of c.errors) console.warn('runner.json claudeLogins: ' + e);
+      if (!opts.readOnly) for (const e of c.errors) console.warn('runner.json claudeLogins: ' + e);
       return c.logins.length ? { claudeLogins: c.logins } : {};
     })(parseClaudeLogins(json.claudeLogins, userHome)),
     poolFolders: folderMap(json.poolFolders) ?? { ...DEFAULT_POOL_FOLDERS },
@@ -589,7 +553,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnl
 // then runner.json, then the main login's `connectors` MCP server. The
 // gateway's calls carry its token, so a URL that isn't https (or plain
 // http to this Mac) leaves it off rather than falling back on the next.
-function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv, claudeJson: string): Pick<Config, 'connectorsUrl' | 'connectorsClient' | 'connectorsRefused'> {
+function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv, claudeJson: string): Pick<Config, 'connectorsUrl' | 'connectorsRefused'> {
   const fromEnv = env.THREADBEAR_CONNECTORS_URL;
   const found = fromEnv !== undefined ? (fromEnv.trim() && fromEnv.trim() !== 'off' ? { url: fromEnv.trim(), from: 'THREADBEAR_CONNECTORS_URL' } : undefined) : gatewayUrlFrom(raw, claudeJson);
   if (!found) return {};
@@ -597,8 +561,7 @@ function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv,
   if (problem) return { connectorsRefused: `${found.from} ${problem}` };
   const url = gatewayBase(found.url);
   if (!url) return {};
-  const client = fromEnv !== undefined ? undefined : findGatewayClient(raw, claudeJson);
-  return { connectorsUrl: url, ...(client ? { connectorsClient: client } : {}) };
+  return { connectorsUrl: url };
 }
 
 // THREADBEAR_SYNC=off wins over runner.json; THREADBEAR_SYNC_URL points a
@@ -616,8 +579,12 @@ function syncConfig(raw: RunnerJson['sync'], env: NodeJS.ProcessEnv): Config['sy
   // Where the website is, for a self-hosted backend, which serves it on a
   // port of its own (docs/self-hosting.md). A cloud deployment leaves it
   // out: its site is the .convex.site twin of url.
-  const site = nonEmpty(raw?.site);
-  if (site) out.site = site;
+  try {
+    const site = websiteUrl(raw?.site);
+    if (site) out.site = site;
+  } catch (e) {
+    out.siteRefused = (e as Error).message;
+  }
   const name = nonEmpty(raw?.name);
   if (name) out.name = name;
   const runnerId = nonEmpty(raw?.runnerId);
@@ -750,6 +717,52 @@ export function ensureHome(home: string): void {
     fs.writeFileSync(tokenPath, crypto.randomBytes(32).toString('base64url') + '\n', { mode: 0o600 });
   }
   fs.chmodSync(tokenPath, 0o600);
+}
+
+// Separate from the RPC bearer: possession of that token must not let a
+// caller forge another runner's in-memory process attribution.
+export function readRegistryKey(home: string): string {
+  const dir = paths.secrets(home);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, 'process-registry-key');
+  const tmpPrefix = 'process-registry-key.';
+  if (!fs.existsSync(file)) {
+    // Written whole to a temporary name, then linked into place, so a
+    // second runner starting at the same moment never reads a half-written
+    // key: the link either lands or finds the other runner's.
+    const tmp = path.join(dir, `${tmpPrefix}${process.pid}.${crypto.randomBytes(6).toString('hex')}`);
+    fs.writeFileSync(tmp, crypto.randomBytes(32).toString('base64url') + '\n', { flag: 'wx', mode: 0o600 });
+    try {
+      fs.linkSync(tmp, file);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      // A filesystem without hard links: claim the name directly instead.
+      if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS' || code === 'EINVAL') {
+        try { fs.copyFileSync(tmp, file, fs.constants.COPYFILE_EXCL); } catch (c) { if ((c as NodeJS.ErrnoException).code !== 'EEXIST') throw c; }
+      } else if (code !== 'EEXIST') throw e;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+  // Temporary names left by a runner that stopped mid-way (or another one
+  // starting now) still count as links to the key: drop them. Removing
+  // one another runner is about to remove itself is harmless.
+  const key = fs.lstatSync(file, { bigint: true });
+  for (const name of key.nlink > 1n && key.ino !== 0n ? fs.readdirSync(dir) : []) {
+    if (!name.startsWith(tmpPrefix)) continue;
+    try {
+      const other = fs.lstatSync(path.join(dir, name), { bigint: true });
+      if (other.ino === key.ino && other.dev === key.dev) fs.rmSync(path.join(dir, name), { force: true });
+    } catch { /* gone already */ }
+  }
+  const stat = fs.lstatSync(file);
+  // One link only: a hard link elsewhere would let whoever made it read or
+  // replace the key from outside the secrets folder.
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 128) throw new Error('Invalid process registry signing-key file');
+  fs.chmodSync(file, 0o600);
+  const value = fs.readFileSync(file, 'utf8').trim();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(value)) throw new Error('Invalid process registry signing key');
+  return value;
 }
 
 export function readToken(home: string): string {

@@ -13,8 +13,9 @@ use crate::tips::Tip as _;
 use crate::{call, icons};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
@@ -124,7 +125,8 @@ fn cli_failure_key(cli: &threadbear_core::updates::CliStatus) -> String {
 pub(crate) struct LimitAdvice {
     pub(crate) text: String,
     /// The logins it could carry on with now, best first, each with its
-    /// row in the Continue now on menu: "mike (78% left)".
+    /// title: "mike (78% left)". Continue now opens the picker on the
+    /// first's pool.
     pub(crate) targets: Vec<(String, String)>,
     /// A turn stopped at the limit (or the thread is waiting for room), so
     /// there's something to carry on: the box offers to do it by itself.
@@ -132,7 +134,7 @@ pub(crate) struct LimitAdvice {
     /// through the backend yet.
     pub(crate) stopped: bool,
     /// A turn stopped at the limit, or it's waiting for room, on any
-    /// runner: Continue now on asks it to carry on there at once
+    /// runner: a pick from Continue now asks it to carry on there at once
     /// (`carryOn`), which another runner's thread takes through the backend
     /// too (API 77). Without it, a thread whose Carry on by itself is off
     /// moved to the new login and sat there (Codex's review, 13 Nov).
@@ -235,9 +237,9 @@ impl Threadbear {
         let schedule = thread.schedule.clone();
         h_flex()
             .min_w_0()
-            // Where the Swift bar's title line sits, measured against it
-            // (features/tools/compare.ts): 7 further in and 1 lower than the
-            // dock's padding alone puts it.
+            // Where the Swift bar's title line sat, measured against it
+            // (features/tools/compare.ts, gone with the Swift app): 7 further
+            // in and 1 lower than the dock's padding alone puts it.
             .pl(px(7.))
             .relative()
             .top(px(1.))
@@ -508,6 +510,59 @@ impl Threadbear {
         cx.notify();
     }
 
+    /// A menu's Rename: a small box over the window that renames that thread
+    /// where it is. The bar's title only shows the open thread, and not at
+    /// all when its panel's title is hidden, so opening the thread to edit it
+    /// there switched away from what Mike was on (ryryo, 29 Nov).
+    pub(crate) fn rename_in_box(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.threads.get(&id).map(|t| t.title.clone()) else {
+            return;
+        };
+        let field = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Thread title")
+                .default_value(title)
+        });
+        crate::unsent::watch_in(&field, "the rename box", Some(id.clone()), cx);
+        // Selected, so typing replaces it, as in the bar.
+        field.update(cx, |s, cx| s.select_all(window, cx));
+        let (entity, typed) = (cx.entity().downgrade(), field.clone());
+        // Return is the dialog's OK and Escape its Cancel: the field passes
+        // both on. The new name shows at once (`rename_thread`).
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (entity, field, id) = (entity.clone(), typed.clone(), id.clone());
+            dialog
+                .title("Rename thread")
+                .width(px(380.))
+                .child(
+                    div()
+                        .id("rename-box")
+                        .tip("Return saves, Escape cancels")
+                        .child(Input::new(&typed)),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Rename")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    let title = field.read(cx).value().to_string();
+                    entity
+                        .update(cx, |this, cx| this.rename_thread(&id, &title, cx))
+                        .ok();
+                    true
+                })
+        });
+        let handle = field.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        crate::web_panels::keyboard_to_app(window);
+    }
+
     /// Return or clicking away saves, Escape puts it back. A name given here
     /// is Mike's, so the runner won't let a model or an agent rename it after.
     pub(crate) fn finish_rename(&mut self, save: bool, cx: &mut Context<Self>) {
@@ -546,6 +601,12 @@ impl Threadbear {
             .open_thread()
             .cloned()
             .filter(|_| self.home_page().is_none() && self.projects.open.is_none());
+        let coordinator = self
+            .projects
+            .open
+            .is_some()
+            .then(|| self.render_coordinator_bar(cx))
+            .flatten();
         let back = self.render_history_button(true, cx);
         let forward = self.render_history_button(false, cx);
         let share = thread
@@ -559,6 +620,7 @@ impl Threadbear {
         h_flex()
             .flex_none()
             .items_center()
+            .children(coordinator)
             .child(back)
             .child(forward)
             .children(share)
@@ -706,7 +768,7 @@ impl Threadbear {
         let on = share_is_on(thread);
         let link = self.share_link(thread);
         let id = thread.id.clone();
-        let busy = self.share_busy;
+        let busy = self.share_busy.contains(&id);
         let (secondary, bg, border) = (
             style::secondary_text(cx),
             cx.theme().popover,
@@ -740,7 +802,7 @@ impl Threadbear {
                 .when(selected, |s| s.bg(style::primary_opacity(cx, 0.08)))
                 .text_size(px(style::size::LABEL))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if !this.share_busy {
+                    if !this.share_busy.contains(&id) {
                         this.set_share(id.clone(), access, false, cx);
                     }
                 }))
@@ -786,7 +848,7 @@ impl Threadbear {
                     "arrow.triangle.2.circlepath",
                     "Make a new link. The old one stops working.",
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if !this.share_busy {
+                        if !this.share_busy.contains(&id_for_new) {
                             this.set_share(id_for_new.clone(), "link", true, cx)
                         }
                     }),
@@ -920,30 +982,46 @@ impl Threadbear {
         new_link: bool,
         cx: &mut Context<Self>,
     ) {
-        // One at a time: a second New link while the first is on its way
-        // made two, and the link shown first stopped working.
-        if self.share_busy {
+        // One at a time per thread: a second New link while the first is on its
+        // way made two, and the link shown first stopped working.
+        if !self.share_busy.insert(id.clone()) {
             return;
         }
-        let client = self.client.clone();
         let params = json!({ "threadId": id, "access": access, "newLink": new_link });
-        self.share_busy = true;
+        let going = crate::call_action(self.client.clone(), "threads.share", params);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = call(client, "threads.share", params).await;
+            let res = going.await;
             this.update(cx, |this, cx| {
-                this.share_busy = false;
+                this.share_busy.remove(&id);
                 match res {
                     Ok(v) => {
-                        // Another runner's thread stays that runner's,
-                        // shared (the relay answers for it; 23 Nov review).
-                        if let Ok(t) = serde_json::from_value::<ThreadSummary>(v["thread"].clone())
+                        // Apply ONLY the share field (shielded in Settling on
+                        // remote threads) so a slow reply can't overwrite an
+                        // already-settled archive/star/title.
+                        if let Ok(reply) =
+                            serde_json::from_value::<ThreadSummary>(v["thread"].clone())
                         {
-                            this.store_reply_summary(t);
+                            if let Some(current) = this.threads.get(&id).cloned() {
+                                if let Some(val) = this.pending_updates.confirm_untracked_share(
+                                    &current,
+                                    &reply,
+                                    crate::now_ms(),
+                                ) {
+                                    if let Some(t) =
+                                        this.threads.get_mut(&id).map(std::sync::Arc::make_mut)
+                                    {
+                                        threadbear_core::pending_updates::apply_fields(t, &[val]);
+                                    }
+                                    this.notify_panes_summary(&id, cx);
+                                }
+                            }
                         }
                     }
                     Err(e) => this.show_error(e.message, cx),
                 }
+                // A confirmed share settles on the sidebar's tick.
+                this.sidebar.wake_tick();
                 cx.notify();
             })
             .ok();
@@ -1179,7 +1257,7 @@ impl Threadbear {
             };
             if update.state == "failed" {
                 let key = cli_failure_key(cli);
-                if self.dismissed_cli_failures.contains(&key) {
+                if self.new_thread.prefs.dismissed_cli_failures.contains(&key) {
                     continue;
                 }
                 return Some(Banner {
@@ -1278,7 +1356,14 @@ impl Threadbear {
                             "Hide this until it happens again"
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.dismissed_cli_failures.insert(key.clone());
+                            let dismissed = &mut this.new_thread.prefs.dismissed_cli_failures;
+                            if !dismissed.contains(&key) {
+                                // Keep one entry per provider so old failures don't pile up.
+                                let provider = key.split('|').next().unwrap_or_default();
+                                dismissed.retain(|k| k.split('|').next() != Some(provider));
+                                dismissed.push(key.clone());
+                                crate::prefs::save(&this.new_thread.prefs);
+                            }
                             cx.notify();
                         }))
                         .child("Dismiss"),
@@ -1623,20 +1708,29 @@ impl Threadbear {
                 "No"
             }
         });
-        // The button and the login its menu has picked, the first unless
-        // another was chosen; then every login the menu offers.
-        let picked = self
-            .limit_pick
-            .get(&thread.id)
-            .filter(|id| advice.targets.iter().any(|(t, _)| t == *id))
-            .cloned();
-        let button = picked
-            .as_deref()
-            .and_then(|id| advice.targets.iter().find(|(t, _)| t == id))
-            .or(advice.targets.first())
-            .map(|(_, title)| format!("Continue now on {title}"));
+        // Continue now, when there's a login with room, and the one with
+        // most room, whose pool the picker it opens shows first; then
+        // every login with room.
+        let button = advice.targets.first().map(|_| "Continue now");
+        let best = advice.targets.first().map(|(_, title)| title);
         let menu: Vec<&String> = advice.targets.iter().map(|(_, title)| title).collect();
-        json!({ "text": advice.text, "button": button, "logins": menu, "carryOn": carry_on, "reset": advice.reset.as_ref().map(|(id, tip)| json!({ "accountId": id, "tip": tip, "busy": self.resetting.contains(id) })) })
+        json!({ "text": advice.text, "button": button, "best": best, "logins": menu, "carryOn": carry_on, "reset": advice.reset.as_ref().map(|(id, tip)| json!({ "accountId": id, "tip": tip, "busy": self.resetting.contains(id) })) })
+    }
+
+    pub(crate) fn take_reset_offer(
+        &mut self,
+        action: threadbear_core::reset_hint::ResetAction,
+        runner: Option<String>,
+        account: String,
+        cx: &mut Context<Self>,
+    ) {
+        use threadbear_core::reset_hint::{ResetAction, CLAUDE_USAGE_URL};
+        match action {
+            ResetAction::RedeemCodex => self.use_reset_on(runner, account, cx),
+            ResetAction::OpenClaudeUsage => {
+                crate::open_gate::open_web(CLAUDE_USAGE_URL, cx);
+            }
+        }
     }
 
     /// The limit box's Use a reset (`accounts.useReset`): spends one of the
@@ -1644,24 +1738,58 @@ impl Threadbear {
     /// again until the runner answers; the runner's reading after the reset
     /// lifts the block, and a thread waiting for room carries on by itself.
     pub(crate) fn use_reset(&mut self, account: String, cx: &mut Context<Self>) {
-        if !self.resetting.insert(account.clone()) {
+        self.use_reset_on(None, account, cx);
+    }
+
+    /// Use a reset for one of `runner`'s logins (a remote thread's login
+    /// list), or this Mac's with None. This Mac's runner spends it on its own
+    /// login of the same email if it has one (one subscription), else on
+    /// that runner through Convex. The key it spins under is
+    /// `reset_key`'s.
+    pub(crate) fn use_reset_on(
+        &mut self,
+        runner: Option<String>,
+        account: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = reset_key(runner.as_deref(), &account);
+        if !self.resetting.insert(key.clone()) {
             return;
         }
         cx.notify();
         let client = self.client.clone();
+        let mut params = json!({ "accountId": account });
+        if let Some(runner) = &runner {
+            params["runnerId"] = json!(runner);
+        }
+        let going = crate::call_action(client, "accounts.useReset", params);
         cx.spawn(async move |this, cx| {
-            let res = call(client, "accounts.useReset", json!({ "accountId": account })).await;
+            let res = going.await;
             this.update(cx, |t, cx| {
-                t.resetting.remove(&account);
-                let name =
-                    threadbear_core::logins::short_account_name(&account, &t.logins.accounts);
+                t.resetting.remove(&key);
+                let logins = match runner.as_deref() {
+                    Some(r) => t.remote.logins.get(r).unwrap_or(&t.logins),
+                    None => &t.logins,
+                };
+                let name = threadbear_core::logins::short_account_name(&account, &logins.accounts);
                 match res {
                     Ok(v) => {
                         // The login as the runner has it after the reset, so
                         // the box goes now rather than with the next
-                        // accounts.updated (up to 5 s later).
-                        if v["account"].is_object() {
-                            t.logins.replace_account(&v["account"]);
+                        // accounts.updated (up to 5 s later). Another
+                        // runner's list is read again instead: the answer
+                        // may be this Mac's twin of that login.
+                        match runner.clone() {
+                            Some(r) => {
+                                if v["account"].is_object() {
+                                    t.logins.replace_same_login(&v["account"]);
+                                }
+                                t.load_remote_logins(r, cx);
+                            }
+                            None if v["account"].is_object() => {
+                                t.logins.replace_account(&v["account"]);
+                            }
+                            None => {}
                         }
                         match v["outcome"].as_str() {
                             Some("reset") | Some("alreadyRedeemed") => {
@@ -1690,6 +1818,11 @@ impl Threadbear {
         .detach();
     }
 
+    /// Whether a Use a reset is on its way for this login (`use_reset_on`).
+    pub(crate) fn resetting_login(&self, runner: Option<&str>, account: &str) -> bool {
+        self.resetting.contains(&reset_key(runner, account))
+    }
+
     /// The Usage panel's Find work for it (`accounts.findWork`): the runner
     /// starts a thread on that login suggesting work for the rest of its
     /// week, or answers the one it already started, and it opens. The button
@@ -1699,9 +1832,13 @@ impl Threadbear {
             return;
         }
         cx.notify();
-        let client = self.client.clone();
+        let going = crate::call_action(
+            self.client.clone(),
+            "accounts.findWork",
+            json!({ "accountId": account }),
+        );
         cx.spawn(async move |this, cx| {
-            let res = call(client, "accounts.findWork", json!({ "accountId": account })).await;
+            let res = going.await;
             this.update(cx, |t, cx| {
                 t.usage.finding_work.remove(&account);
                 match res {
@@ -1750,36 +1887,6 @@ impl Threadbear {
 
     pub(crate) fn switch_account(&mut self, thread: &str, account: String, cx: &mut Context<Self>) {
         self.update_thread(thread, |_| {}, json!({ "accountId": account }), cx);
-    }
-
-    /// The limit box's Continue now on: pins the thread to that login and,
-    /// when its turn stopped at the limit on this Mac, carries on there at
-    /// once (`threads.update` `carryOn`) rather than waiting for a message.
-    pub(crate) fn continue_now_on(
-        &mut self,
-        thread: &str,
-        account: String,
-        carry_on: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let mut change = json!({ "accountId": account });
-        if carry_on {
-            change["carryOn"] = json!(true);
-        }
-        self.limit_pick.remove(thread);
-        // At once, so the box goes and can't be pressed twice: pinned to
-        // that login, and no longer waiting. A refusal puts it back.
-        let to = account;
-        self.update_thread(
-            thread,
-            move |t| {
-                t.account_id = to;
-                t.pool_id = None;
-                t.waiting_for_room = None;
-            },
-            change,
-            cx,
-        );
     }
 
     /// Whether the open thread's last turn failed with its login refused
@@ -2091,11 +2198,7 @@ impl Threadbear {
 
     /// `refusalTarget`: a Claude turn the safeguards refused, with a Codex
     /// login that can carry on.
-    pub(crate) fn refusal_target(
-        &self,
-        thread: &ThreadSummary,
-        cx: &App,
-    ) -> Option<(String, String)> {
+    pub(crate) fn refusal_target(&self, thread: &ThreadSummary, cx: &App) -> Option<RefusalTarget> {
         if thread.status != "error" || thread.provider != "claude" {
             return None;
         }
@@ -2110,19 +2213,7 @@ impl Threadbear {
         if !refused {
             return None;
         }
-        self.logins
-            .accounts
-            .iter()
-            .find(|a| {
-                a.provider == "codex"
-                    && a.models.iter().any(|m| m.id == REFUSAL_MODEL)
-                    && !a
-                        .usage
-                        .as_ref()
-                        .is_some_and(|u| u["blocked"].as_bool() == Some(true))
-                    && a.note.as_deref().unwrap_or("").is_empty()
-            })
-            .map(|a| (a.id.clone(), a.name()))
+        best_refusal_target(&self.logins.accounts)
     }
 
     /// `RefusalOffer`: "Claude couldn't continue with this message." with
@@ -2137,13 +2228,12 @@ impl Threadbear {
         let t = app.read(cx);
         // Any box's own thread, in the main panel or one of its own.
         let thread = t.threads.get(thread_id)?;
-        let (account, title) = t.refusal_target(thread, cx)?;
+        let target = t.refusal_target(thread, cx)?;
         let continuing = t.continuing_refusal.contains(thread_id);
         Some(Self::render_refusal_offer(
             app.downgrade(),
             thread_id.to_owned(),
-            account,
-            title,
+            target,
             continuing,
             cx,
         ))
@@ -2152,12 +2242,16 @@ impl Threadbear {
     fn render_refusal_offer(
         app: WeakEntity<Threadbear>,
         id: String,
-        account: String,
-        title: String,
+        target: RefusalTarget,
         continuing: bool,
         cx: &App,
     ) -> AnyElement {
-        let tip = format!("Move this thread to {title} on GPT-6.1-Sol and continue the task. Your draft stays in the box.");
+        let tip = format!(
+            "Move this thread to {} on {} and continue the task. Your draft stays in the box.",
+            target.account_name, target.model_title
+        );
+        let account = target.account_id;
+        let model = target.model_id;
         let (hairline, fill, secondary) = (
             style::hairline(cx),
             style::card_background(cx),
@@ -2197,7 +2291,12 @@ impl Threadbear {
                     s.cursor_pointer().on_click(move |_: &ClickEvent, _, cx| {
                         if let Some(app) = app.upgrade() {
                             app.update(cx, |this, cx| {
-                                this.continue_refusal(id.clone(), account.clone(), cx)
+                                this.continue_refusal(
+                                    id.clone(),
+                                    account.clone(),
+                                    model.clone(),
+                                    cx,
+                                )
                             });
                         }
                     })
@@ -2217,6 +2316,7 @@ impl Threadbear {
         &mut self,
         thread: String,
         account: String,
+        model: String,
         cx: &mut Context<Self>,
     ) {
         if !self.continuing_refusal.insert(thread.clone()) {
@@ -2226,11 +2326,12 @@ impl Threadbear {
         let client = self.client.clone();
         // The runner it's shown on, as every send says it (thread.rs, Daybreak 113).
         let runner_id = self.threads.get(&thread).and_then(|t| t.runner_id.clone());
-        let params = json!({ "threadId": thread, "accountId": account, "model": REFUSAL_MODEL });
+        let params = json!({ "threadId": thread, "accountId": account, "model": model });
+        let going = crate::call_action(client.clone(), "threads.update", params);
         cx.spawn(async move |this, cx| {
-            let moved = call(client.clone(), "threads.update", params).await;
+            let moved = going.await;
             let sent = match &moved {
-                Ok(v) if v["thread"]["provider"] == "codex" => call(client, "threads.send", json!({ "threadId": thread, "text": REFUSAL_CONTINUATION, "runnerId": runner_id })).await.map(|_| ()),
+                Ok(v) if v["thread"]["provider"] == "codex" => crate::call_action(client, "threads.send", json!({ "threadId": thread, "text": REFUSAL_CONTINUATION, "runnerId": runner_id })).await.map(|_| ()),
                 Ok(_) => Err(threadbear_client::runner::RpcError { code: -1, message: "Codex Sol is no longer available. Choose a model to carry on.".into(), data: None }),
                 Err(e) => Err(e.clone()),
             };
@@ -2352,8 +2453,9 @@ impl Threadbear {
         };
         let params = json!({ "cwd": checkout, "text": threadbear_core::investigate::prompt(&report), "title": threadbear_core::investigate::title(&report), "permissionMode": "full" });
         let reported = report.message;
+        let going = crate::call_action(client, "threads.create", params);
         cx.spawn_in(window, async move |this, cx| {
-            let res = call(client, "threads.create", params).await;
+            let res = going.await;
             this.update_in(cx, |this, window, cx| {
                 this.creating_investigation = false;
                 match res {
@@ -2654,14 +2756,69 @@ impl Threadbear {
     #[cfg(feature = "automation")]
     pub(crate) fn refusal_status(&self, cx: &App) -> String {
         match self.open_thread().and_then(|t| self.refusal_target(t, cx)) {
-            Some((account, _)) => format!("ok {account} {REFUSAL_MODEL}"),
+            Some(target) => format!("ok {} {}", target.account_id, target.model_id),
             None => "ok none".into(),
         }
     }
 }
 
-/// `RefusalRecovery.model` and `continuation`.
-const REFUSAL_MODEL: &str = "gpt-6.1-sol";
+/// The Codex login and latest Sol model that Continue with Codex Sol switches to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RefusalTarget {
+    pub(crate) account_id: String,
+    pub(crate) account_name: String,
+    pub(crate) model_id: String,
+    pub(crate) model_title: String,
+}
+
+fn best_refusal_target(accounts: &[threadbear_core::logins::Account]) -> Option<RefusalTarget> {
+    let mut best: Option<(
+        Vec<u64>,
+        &threadbear_core::logins::Account,
+        &threadbear_core::logins::ModelChoice,
+    )> = None;
+    for account in accounts {
+        if account.provider != "codex"
+            || account
+                .usage
+                .as_ref()
+                .is_some_and(|u| u["blocked"].as_bool() == Some(true))
+            || !account.note.as_deref().unwrap_or("").is_empty()
+        {
+            continue;
+        }
+        let Some(choice) = threadbear_core::logins::latest_codex_sol(&account.models) else {
+            continue;
+        };
+        let Some(version) = threadbear_core::logins::choice_sol_version(choice) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_ver, _, _)| {
+            threadbear_core::logins::cmp_model_version(&version, best_ver).is_gt()
+        }) {
+            best = Some((version, account, choice));
+        }
+    }
+    let (_, account, choice) = best?;
+    let model_id = if choice.id.is_empty() {
+        choice.model.clone()
+    } else {
+        choice.id.clone()
+    };
+    let model_title = if choice.title.is_empty() {
+        threadbear_core::composer::model_title(Some(&model_id))
+    } else {
+        choice.title.clone()
+    };
+    Some(RefusalTarget {
+        account_id: account.id.clone(),
+        account_name: account.name(),
+        model_id,
+        model_title,
+    })
+}
+
+/// `RefusalRecovery.continuation`.
 const REFUSAL_CONTINUATION: &str = "Please continue with the task from where it stopped.";
 
 fn share_is_on(thread: &ThreadSummary) -> bool {
@@ -2716,6 +2873,15 @@ fn send_failed_text(what: &str, title: &str, unanswered: bool) -> String {
     }
 }
 
+/// What a Use a reset spins under: the login's id on this Mac's runner,
+/// `runner/id` on another's, as the same id there is another login.
+pub(crate) fn reset_key(runner: Option<&str>, account: &str) -> String {
+    match runner {
+        Some(runner) => format!("{runner}/{account}"),
+        None => account.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod send_failed_tests {
     use super::send_failed_text;
@@ -2733,5 +2899,102 @@ mod send_failed_tests {
     #[test]
     fn a_lost_connection_says_it_wasnt_sent() {
         assert_eq!(send_failed_text("Couldn't reach the runner.", "  ", false), "Couldn't reach the runner. Your message to this thread wasn't sent. It's back in its box.");
+    }
+}
+
+#[cfg(test)]
+mod refusal_target_tests {
+    use super::{best_refusal_target, RefusalTarget};
+    use serde_json::json;
+    use threadbear_core::logins::{Account, ModelChoice};
+
+    fn codex(id: &str, email: &str, models: Vec<ModelChoice>) -> Account {
+        Account {
+            id: id.into(),
+            provider: "codex".into(),
+            email: Some(email.into()),
+            models,
+            ..Default::default()
+        }
+    }
+
+    fn choice(id: &str, title: &str) -> ModelChoice {
+        ModelChoice {
+            id: id.into(),
+            model: id.into(),
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn picks_eligible_codex_login_with_highest_sol_version() {
+        let mut blocked = codex(
+            "codex-blocked",
+            "blocked@example.com",
+            vec![choice("gpt-6.3-sol", "GPT-6.3-Sol")],
+        );
+        blocked.usage = Some(json!({ "blocked": true }));
+
+        let mut noted = codex(
+            "codex-noted",
+            "noted@example.com",
+            vec![choice("gpt-6.3-sol", "GPT-6.3-Sol")],
+        );
+        noted.note = Some("Hooks only".into());
+
+        let claude = Account {
+            id: "claude-main".into(),
+            provider: "claude".into(),
+            models: vec![choice("gpt-6.9-sol", "GPT-6.9-Sol")],
+            ..Default::default()
+        };
+        let older = codex(
+            "codex-old",
+            "old@example.com",
+            vec![choice("gpt-6.1-sol", "GPT-6.1-Sol")],
+        );
+        let newer = codex(
+            "codex-new",
+            "new@example.com",
+            vec![
+                choice("gpt-6.2-astra", "GPT-6.2-Astra"),
+                choice("gpt-6.2-sol", "GPT-6.2-Sol"),
+            ],
+        );
+        let tie = codex(
+            "codex-tie",
+            "tie@example.com",
+            vec![choice("gpt-6.2-sol", "GPT-6.2-Sol")],
+        );
+
+        let accounts = vec![claude, blocked, noted, older, newer, tie];
+        assert_eq!(
+            best_refusal_target(&accounts),
+            Some(RefusalTarget {
+                account_id: "codex-new".into(),
+                account_name: "new@example.com".into(),
+                model_id: "gpt-6.2-sol".into(),
+                model_title: "GPT-6.2-Sol".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn formats_model_title_when_choice_title_is_empty() {
+        let accounts = vec![codex(
+            "codex-main",
+            "sam@example.com",
+            vec![choice("gpt-6.2-sol", "")],
+        )];
+        assert_eq!(
+            best_refusal_target(&accounts),
+            Some(RefusalTarget {
+                account_id: "codex-main".into(),
+                account_name: "sam@example.com".into(),
+                model_id: "gpt-6.2-sol".into(),
+                model_title: "GPT-6.2-Sol".into(),
+            })
+        );
     }
 }

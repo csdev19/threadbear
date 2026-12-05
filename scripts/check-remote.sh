@@ -10,7 +10,7 @@
 # goes to the first one that's free and can run it, or waits for the first
 # that can, and leaves that line for another that frees up before its turn
 # comes (leave_line, below). A Linux host only takes what needs no Mac: a --quick run that
-# doesn't touch ios/, app/ or dock/ (each brings in Swift), with no --shots.
+# doesn't touch ios/ (it brings in Swift).
 # Mike asked on 6 Nov, when nine threads' checks queued at once.
 #
 # A landing's check (THREADBEAR_CHECK_FIRST) that needs a Mac, with a Linux
@@ -65,6 +65,17 @@ BASE_REL=".cache/threadbear-check"
 # on one line and the columns the same on macOS and Linux.
 free_cmd='df -Pk . 2>/dev/null | awk "END { print \$4 }"'
 
+# The copy as a repo of its own, its one commit the files as sent. With no
+# global or system git config: the host's own filters and hooks (git-lfs's,
+# a hook.<name>.command) aren't the copy's to run, though its .gitattributes
+# could pick them (Gemini's review of 187/188, 27 Nov 2026).
+commit_copy() {
+  (cd "$1" && export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
+    && git init -q -b main --template= \
+    && git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null add -A \
+    && git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null -c commit.gpgSign=false -c user.name=check -c user.email=check@localhost commit -qm "check copy")
+}
+
 # ---- On the check host: scripts/check-remote.sh --on-host <id> [options]
 if [ "${1:-}" = "--on-host" ]; then
   id="$2"
@@ -83,7 +94,10 @@ if [ "${1:-}" = "--on-host" ]; then
   # An ssh session's PATH has no nvm, so find-node.sh looks there too.
   . "${BASH_SOURCE[0]%/*}/../runner/scripts/find-node.sh"
   NODE="$(threadbear_find_node)" || exit 1
-  export PATH="${NODE%/*}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+  # Then the host's own bin, for a tool its owner installed without sudo
+  # (ImageMagick on a Linux box): after the system's, so it adds and never
+  # replaces.
+  export PATH="${NODE%/*}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:$base/bin"
   # Everything the tests make in a temp folder goes here and is deleted
   # with the run, so nothing piles up in /var/folders.
   export TMPDIR="$base/tmp-$id"
@@ -168,8 +182,7 @@ if [ "${1:-}" = "--on-host" ]; then
 
   # A git repo of its own, on main, as some tests run git in the repo
   # (deploy-backend.mjs reads HEAD). Its one commit is the copy as sent.
-  (cd "$src" && git init -q -b main && git add -A && git -c user.name=check -c user.email=check@localhost commit -qm "check copy") \
-    || { echo "Couldn't make the copy a git repo." >&2; exit 1; }
+  commit_copy "$src" || { echo "Couldn't make the copy a git repo." >&2; exit 1; }
 
   # node_modules per package-lock, kept between runs (the newest three of
   # each). npm ci only when the lockfile is new.
@@ -200,7 +213,7 @@ if [ "${1:-}" = "--on-host" ]; then
     ls -td "$base/deps/$name-"* 2>/dev/null | tail -n +4 | xargs rm -rf
   done
   # The Swift build folders, kept between runs.
-  for dir in app dock ios/ThreadbearKit; do
+  for dir in ios/ThreadbearKit; do
     [ -d "$src/$dir" ] || continue
     name="$(printf '%s' "$dir" | tr -c 'a-zA-Z0-9' '-')"
     mkdir -p "$base/build/$name"
@@ -352,6 +365,15 @@ if [ -n "${THREADBEAR_CHECK_PREFER:-}" ]; then
   fi
 fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -n "${THREADBEAR_NODE:-}" ]; then
+  NODE="$THREADBEAR_NODE"
+elif [ -f "$ROOT/runner/scripts/find-node.sh" ]; then
+  . "$ROOT/runner/scripts/find-node.sh"
+  NODE="$(threadbear_find_node)" || exit 1
+else
+  NODE="$(command -v node || true)"
+fi
+[ -n "$NODE" ] && [ -x "$NODE" ] || { echo "Couldn't find Node for hardened git access." >&2; exit 1; }
 . "$ROOT/scripts/remote-guard-lib.sh"
 alive_stdin 7 || { echo "Couldn't make the pipe that tells a check host this check has gone (alive_stdin)." >&2; exit 1; }
 # A folder only this account can use: it exists (made here if not, mode
@@ -507,7 +529,6 @@ over_time() {
 }
 
 ARGS=()
-SHOTS=""
 ONLY=""
 PART=""
 QUICK=0
@@ -515,9 +536,9 @@ RUNNER_ONLY=0
 ALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --shots)
-      case "$2" in /*) SHOTS="$2" ;; *) SHOTS="$PWD/$2" ;; esac
-      shift ;;
+    --shots|--app)
+      echo "$1 was the Swift Mac app's, which was deleted on 2 Dec 2026." >&2
+      exit 2 ;;
     --quick) QUICK=1; ARGS+=("$1") ;;
     --runner) QUICK=1; RUNNER_ONLY=1; ARGS+=("$1") ;;
     --all) ALL=1; ARGS+=("$1") ;;
@@ -534,32 +555,24 @@ done
 # is (the copy's git has just one commit), as check.sh skips steps by it
 # (see `needed` there).
 changed="$(mktemp)"
-{
-  base="$(git -C "$ROOT" merge-base HEAD main 2>/dev/null)" && git -C "$ROOT" diff --name-only "$base"
-  git -C "$ROOT" ls-files --others --exclude-standard
-} 2>/dev/null | sort -u >"$changed"
+# And every file git doesn't ignore, for the copy below: both from one
+# Node start (runner/scripts/deploy-git.mjs --check-lists).
+files_raw="$(mktemp)"
+files_ok=1
+"$NODE" "$ROOT/runner/scripts/deploy-git.mjs" --check-lists "$ROOT" "$changed" "$files_raw" 2>/dev/null || files_ok=0
 
 # Whether a Linux host can run this: only the runner's, Convex's and the
 # website's checks, so --quick, nothing changed under ios/ (ThreadbearKit's
-# tests), app/ or dock/ (the Mac app's release build) or the mock runner
-# (its Swift tests, which check.sh runs whenever it or they change:
-# swift-freeze.sh --mock-tests), and something changed (with nothing,
-# check.sh itself or --all, it runs everything), no shots. What the GPUI
-# app shares with the Swift app (shared/'s art and Pele) is outside app/
-# since 21 Nov 2026 and doesn't build the frozen Swift app, so it can go to
-# Linux.
+# tests), and something changed (with nothing, check.sh itself or --all, it
+# runs everything). (The Swift Mac app's release build and its mock runner
+# tests went with app/ and dock/, 2 Dec 2026.)
 linux_ok=0
-MOCK_TESTS="$("$ROOT/scripts/swift-freeze.sh" --mock-tests 2>/dev/null | head -1)"
-[ -n "$MOCK_TESTS" ] || MOCK_TESTS='^$'
-if [ "$QUICK" = 1 ] && [ "$ALL" = 0 ] && [ -z "$SHOTS" ] && [ -s "$changed" ] \
-  && ! grep -qE '^ios/|^check\.sh$' "$changed" && ! grep -E '^(app|dock)/' "$changed" >/dev/null \
-  && ! grep -E "$MOCK_TESTS" "$changed" >/dev/null; then linux_ok=1; fi
-# (grep to /dev/null, not -q: -q closing the pipe early fails grep -v under
-# pipefail, and a big change would have looked like none.)
+if [ "$QUICK" = 1 ] && [ "$ALL" = 0 ] && [ -s "$changed" ] \
+  && ! grep -qE '^ios/|^check\.sh$' "$changed"; then linux_ok=1; fi
 # --runner is only Node, whatever changed: the runner's self-update sends
 # it from a clone on main, where nothing has, and with Tinker Desk away a
 # Linux host should still take it rather than this Mac (Codex, 9 Nov).
-if [ "$RUNNER_ONLY" = 1 ] && [ -z "$SHOTS" ]; then linux_ok=1; fi
+if [ "$RUNNER_ONLY" = 1 ]; then linux_ok=1; fi
 # --only names the steps that run, so what changed doesn't decide it: a
 # Linux host can take it when every step named is one it runs in --quick
 # (the Node, site and cargo ones; none of the Swift ones). tb land runs what
@@ -570,8 +583,8 @@ if [ "$RUNNER_ONLY" = 1 ] && [ -z "$SHOTS" ]; then linux_ok=1; fi
 # and with --only it only forces the steps named (Codex's review, 17 Nov).
 # check.sh --part reads this line too (keep it one line, in single quotes):
 # its Linux half runs exactly these, its Mac half the rest.
-LINUX_STEPS='^(runner typecheck|app tools parse|convex typecheck|web typecheck|web tests|lint|site build|feature pairing|features typecheck|runner unit tests|desktop format|desktop lint|desktop core tests|desktop app check|desktop app check \(as installed\)|[a-z ]+ packages)$'
-if [ -n "$ONLY" ] && [ "$QUICK" = 1 ] && [ -z "$SHOTS" ]; then
+LINUX_STEPS='^(runner typecheck|mock runner parse|convex typecheck|web typecheck|web tests|lint|site build|feature pairing|features typecheck|runner unit tests|desktop format|desktop lint|desktop core tests|desktop app check|desktop app check \(as installed\)|[a-z ]+ packages)$'
+if [ -n "$ONLY" ] && [ "$QUICK" = 1 ]; then
   linux_ok=1
   only_rest="$ONLY;"
   while [ -n "$only_rest" ]; do
@@ -581,15 +594,14 @@ if [ -n "$ONLY" ] && [ "$QUICK" = 1 ] && [ -z "$SHOTS" ]; then
   done
 fi
 # The Linux half of a split check runs only what a Linux host can.
-if [ "$PART" = linux ] && [ "$QUICK" = 1 ] && [ -z "$SHOTS" ]; then linux_ok=1; fi
+if [ "$PART" = linux ] && [ "$QUICK" = 1 ]; then linux_ok=1; fi
 # Why it needs a Mac, for the message when only Linux hosts answered.
 MAC_WHY="it isn't --quick"
 if [ "$QUICK" = 1 ]; then
-  if [ -n "$SHOTS" ]; then MAC_WHY="--shots"
-  elif [ -n "$ONLY" ]; then MAC_WHY="--only names a step that needs one"
+  if [ -n "$ONLY" ]; then MAC_WHY="--only names a step that needs one"
   elif [ "$ALL" = 1 ]; then MAC_WHY="--all"
   elif [ ! -s "$changed" ]; then MAC_WHY="nothing changed from main, so it runs everything"
-  else MAC_WHY="it changes ios/, app/, dock/ or check.sh"; fi
+  else MAC_WHY="it changes ios/ or check.sh"; fi
 fi
 
 # The disk a run wants free on its host. On 7 Nov Tinker Desk fell under 1 GiB
@@ -854,10 +866,14 @@ leave_line() {
 # those as there.
 files="$(mktemp)"
 left_out="$(mktemp)"
-(cd "$ROOT" && git ls-files -co --exclude-standard -z) | tr '\0' '\n' \
-  | grep -vE '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' | tr '\n' '\0' >"$files"
-(cd "$ROOT" && git ls-files -co --exclude-standard) \
-  | grep -E '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' >"$left_out"
+if [ "$files_ok" != 1 ]; then
+  rm -f "$files" "$files_raw" "$changed" "$left_out"
+  echo "Couldn't list checkout files safely." >&2
+  exit 1
+fi
+tr '\0' '\n' <"$files_raw" | grep -vE '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' | tr '\n' '\0' >"$files"
+tr '\0' '\n' <"$files_raw" | grep -E '^(docs|site)/.*\.(png|gif|jpe?g|mp4|mov|webp)$' >"$left_out"
+rm -f "$files_raw"
 BASE_ARGS=(${ARGS[@]+"${ARGS[@]}"})
 SKIP=""
 tries=0
@@ -1016,7 +1032,7 @@ names_linux_step() {
 # can_split: a --quick run that needs a Mac and has steps a Linux host can
 # take. Not --shots (Desk Runner's), not --runner (all Linux), not a half.
 can_split() {
-  [ -z "$PART" ] && [ "$QUICK" = 1 ] && [ "$RUNNER_ONLY" = 0 ] && [ -z "$SHOTS" ] && [ "$linux_ok" = 0 ] && names_linux_step
+  [ -z "$PART" ] && [ "$QUICK" = 1 ] && [ "$RUNNER_ONLY" = 0 ] && [ "$linux_ok" = 0 ] && names_linux_step
 }
 # host_os <host>: what the probe says it runs, or nothing.
 host_os() {
@@ -1264,20 +1280,11 @@ while :; do
   fi
 
   ARGS=(${BASE_ARGS[@]+"${BASE_ARGS[@]}"})
-  remote_shots=""
-  [ -z "$SHOTS" ] || { remote_shots="$remote_base/shots-$id"; ARGS+=(--shots "$remote_shots"); }
 
   quoted=""
   for a in ${ARGS[@]+"${ARGS[@]}"}; do quoted+=" $(printf '%q' "$a")"; done
   inner="/bin/bash $(printf '%q' "$remote_run/scripts/check-remote.sh") --on-host $id$quoted"
-  # The design screenshots go through Desk Runner, which has Screen Recording
-  # there; over plain ssh they'd be drawn in-process, with the sidebar's
-  # glass a flat fill.
   guard_pid=-
-  if [ -n "$SHOTS" ]; then
-    guard_pid="$BASE_REL/check-$id.pid"
-    inner="\$HOME/.local/bin/desk $(printf '%q' "perl -e 'setpgrp(0, 0); exec @ARGV' /bin/bash $(printf '%q' "$remote_run/scripts/check-remote.sh") --on-host $id --pidfile $guard_pid$quoted")"
-  fi
   # Under hangup-guard.sh, so the check stops there when this does, or when
   # `watched` gives up on the host, rather than running on with the host's
   # lock (13 Nov, remote.sh's run that went on recording on Tinker Desk). Its
@@ -1421,10 +1428,6 @@ fi
 watched "$HOST" "${SSH[@]}" "$HOST" "rm -rf '$remote_base/kept-$id' '$remote_run'" 2>/dev/null
 [ -n "$(ls -A "$local_logs")" ] || rmdir "$local_logs"
 
-if [ -n "$SHOTS" ]; then
-  mkdir -p "$SHOTS"
-  watched "$HOST" rsync -a -e "${SSH[*]}" "$HOST:$remote_shots/" "$SHOTS/" >/dev/null && watched "$HOST" "${SSH[@]}" "$HOST" "rm -rf '$remote_shots'"
-fi
 # Last, so it's the line read: what a full disk breaks often looks nothing like
 # one (a CodeSign error, 7 Nov).
 if [ "${DISK_OUT:-0}" = 1 ]; then

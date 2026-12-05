@@ -86,6 +86,7 @@ export class ClaudeNormalizer {
         this.lifecycle = true;
         if (typeof msg.command_uuid === 'string' && ['queued', 'started', 'cancelled'].includes(msg.state)) out.push({ kind: 'messageState', id: msg.command_uuid, state: msg.state });
         if (msg.state === 'started') {
+          if (this.turn === 'none') this.ctx.beginTurn?.();
           this.turn = 'user';
           if (typeof msg.command_uuid === 'string') this.command = msg.command_uuid;
           this.flushNote(out);
@@ -130,6 +131,7 @@ export class ClaudeNormalizer {
   // answering a message the runner sent is a turn the CLI started itself.
   private turnStarting(out: AdapterOutput[]): void {
     if (this.turn !== 'none') return;
+    this.ctx.beginTurn?.();
     const own = this.lifecycle || this.unanswered === 0;
     this.turn = own ? 'own' : 'user';
     if (own) {
@@ -450,10 +452,11 @@ export class ClaudeNormalizer {
 
   // Big output (Bash over about 30 KB) is saved by the CLI to a file in the
   // account's folder, and the result only holds a preview. Keep a copy of
-  // the full output in the thread and point at it.
+  // the full output in the thread and point at it. Only the CLI's own field
+  // says where: the path in a preview's text is whatever the tool printed
+  // (an agent can print one naming any file), so it's never followed.
   private persistedOutput(id: string, text: string, tur: AnyMsg | undefined): { text: string; truncated: boolean; blobPath?: string } | null {
-    let src = typeof tur?.persistedOutputPath === 'string' ? (tur.persistedOutputPath as string) : '';
-    if (!src && text.startsWith('<persisted-output>')) src = /Full output saved to: (.+)/.exec(text)?.[1]?.trim() ?? '';
+    const src = typeof tur?.persistedOutputPath === 'string' ? (tur.persistedOutputPath as string) : '';
     if (!src) return null;
     const blobPath = this.ctx.copyBlob(id, src);
     const r = truncateText(text, id, this.ctx);
@@ -490,11 +493,12 @@ export class ClaudeNormalizer {
 
   // The account's room left, which the CLI reports with every model call.
   // It goes to the UsageStore; status "rejected" means the login is at its
-  // limit, and a turn that then fails failed on it.
+  // limit, and a turn that then fails failed on it, unless it is carrying on
+  // with extra usage (onExtraUsage).
   private rateLimit(msg: AnyMsg, out: AdapterOutput[]): void {
     const reading = rateLimitReading(msg.rate_limit_info);
     if (!reading) return;
-    if (reading.blocked) this.limitRejected = true;
+    if (msg.rate_limit_info.status === 'rejected' && !onExtraUsage(msg.rate_limit_info)) this.limitRejected = true;
     out.push({ kind: 'limits', ...reading });
   }
 
@@ -560,7 +564,7 @@ export class ClaudeNormalizer {
 // A login the CLI couldn't use, when the made-up assistant message saying
 // so didn't come first: "Failed to authenticate: OAuth session expired and
 // could not be refreshed", "Invalid API key · Please run /login".
-export const AUTH_TEXT = /failed to authenticate|oauth (session|token) (has )?expired|authentication_error|invalid api key|please run \/login|not logged in|disabled claude subscription access/i;
+export const AUTH_TEXT = /failed to authenticate|oauth (session|token) (has )?expired|authentication_error|invalid api key|please run \/login|not logged in|disabled claude subscription access|can't use your claude subscription|payment is past due/i;
 
 // What a failed turn says when the API couldn't be reached at all, after
 // the CLI's own retries: its connection-error messages ("API Error: Can't
@@ -570,7 +574,7 @@ export const AUTH_TEXT = /failed to authenticate|oauth (session|token) (has )?ex
 // (a 500, overloaded) isn't one: those are real answers, not a lost line.
 export const NETWORK_TEXT = /^API Error: (Can't reach the API server|No internet route|Connection dropped|Connection refused|Unable to connect to API|Connection error|Request timed out)/i;
 
-export const USAGE_LIMIT_TEXT = /hit your (usage )?limit|usage limit reached|rate_limit_error/i;
+export const USAGE_LIMIT_TEXT = /hit your (?:usage |5[- ]hour )?limit|usage limit reached|rate_limit_error/i;
 
 // Claude's single-window rateLimitType names, as protocol windows.
 const RATE_LIMIT_WINDOWS: Record<string, { kind: UsageWindow['kind']; title: string }> = {
@@ -594,11 +598,27 @@ function usageWindow(type: string, utilization: unknown, resetsAt: unknown): Usa
   return w;
 }
 
+// Past the plan's limit but carrying on with billed extra usage: the CLI
+// still marks the plan window "rejected", with isUsingOverage true (or
+// overageStatus "allowed" / "allowed_warning" on older CLIs that omit
+// isUsingOverage). While extra usage is active and not itself rejected,
+// turns continue and the login is not blocked.
+export function onExtraUsage(info: AnyMsg | undefined): boolean {
+  if (!info || typeof info !== 'object') return false;
+  if (info.overageStatus === 'rejected') return false;
+  if (typeof info.isUsingOverage === 'boolean') return info.isUsingOverage;
+  // Without isUsingOverage, don't let an account-level overageStatus hide a
+  // model-specific rejection (e.g. Fable's weekly window).
+  const rejected = typeof info.rateLimitType === 'string' ? RATE_LIMIT_WINDOWS[info.rateLimitType] : undefined;
+  if (rejected?.kind === 'weekly_model') return false;
+  return info.status === 'rejected' && (info.overageStatus === 'allowed' || info.overageStatus === 'allowed_warning');
+}
+
 // A rate_limit_event's rate_limit_info as a reading. The CLI sends
 // unifiedWindows (five_hour, seven_day and, for logins that have it,
 // seven_day_overage_included) though sdk.d.ts doesn't list
 // it; without it, the documented single rateLimitType and utilization.
-export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked: boolean } | undefined {
+export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number } | undefined {
   if (!info || typeof info !== 'object') return undefined;
   const windows: UsageWindow[] = [];
   const unified = info.unifiedWindows;
@@ -612,8 +632,25 @@ export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWind
     const win = usageWindow(info.rateLimitType, info.utilization, info.resetsAt);
     if (win) windows.push(win);
   }
-  const blocked = info.status === 'rejected';
+  const blocked = info.status === 'rejected' && !onExtraUsage(info);
+  const rejected = typeof info.rateLimitType === 'string' ? RATE_LIMIT_WINDOWS[info.rateLimitType] : undefined;
+  if (blocked && rejected?.kind === 'weekly_model') {
+    const at = windows.findIndex((w) => w.title === rejected.title);
+    const window = { ...usageWindow(info.rateLimitType, 1, info.resetsAt), ...windows[at], ...rejected, remainingPercent: 0 };
+    // Preserve the rejection for this turn via limitRejected, but don't
+    // publish it as blocking every model on the login.
+    if (at === -1) windows.push(window);
+    else windows[at] = window;
+    return { windows };
+  }
   if (!windows.length && typeof info.status !== 'string') return undefined;
+  // Rejected with no window at its limit to say when it ends (a
+  // rateLimitType not listed above, like "overage", or no utilization):
+  // the event's own reset does, or the block would never end, as a Claude
+  // login is never rechecked (UsageStore.record).
+  const resetsAt = info.resetsAt;
+  const unexplained = blocked && !windows.some((w) => w.remainingPercent < 1 && w.resetsAt);
+  if (unexplained && typeof resetsAt === 'number' && Number.isFinite(resetsAt) && resetsAt > 0) return { windows, blocked, blockedUntil: resetsAt * 1000 };
   return { windows, blocked };
 }
 

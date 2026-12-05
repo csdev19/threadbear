@@ -1456,12 +1456,11 @@ impl App {
         })
     }
 
-    /// Runs `callback` and returns every entity it read, including ones
-    /// something earlier in the frame had already read. A cached view keeps
-    /// this set and replays it on later frames, so the window goes on
-    /// redrawing the view when any of them notifies. Leaving out what was read
-    /// before lost the view's own children once that earlier read stopped:
-    /// their notify reached no window and the view replayed stale.
+    /// Runs `callback` and returns every entity it read, including ones read
+    /// earlier in the frame. A cached view keeps this set and the window
+    /// redraws the view when any of them notifies. Leaving out earlier reads
+    /// lost the view's own children once that earlier read stopped, so their
+    /// notify reached no window and the view replayed stale.
     pub(crate) fn detect_accessed_entities<R>(
         &mut self,
         callback: impl FnOnce(&mut App) -> R,

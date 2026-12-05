@@ -5,8 +5,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness } from '../helpers/fakes.ts';
 import { findWorktreePatch } from '../../src/patches.ts';
-import { cleanUpWorktree, clearBuildCaches, land, makeWorktree, MAX_SPARES } from '../../src/worktrees.ts';
-import { HOOK_PATCH, KEEP, addBorrowScript, archiveAfterEdit, wrapGit, capture, commit, harness, hookRuns, isLocked, makeBranch, makeRepo, notes, sh, slowWorktreeRemoval, threadWithWorktree, toldAgent, until, write } from '../helpers/worktrees-harness.ts';
+import { asGitFrom, cleanUpWorktree, clearBuildCaches, land, makeWorktree, MAX_SPARES } from '../../src/worktrees.ts';
+import { PatchTrust } from '../../src/patch-trust.ts';
+import { recordLandedMain } from '../../src/main-vouch.ts';
+import { EXPOSURE_SLACK_MS, Exposure, setExposure } from '../../src/patch-exposure.ts';
+import { HOOK_PATCH, KEEP, PATCH, addBorrowScript, archiveAfterEdit, wrapGit, capture, commit, harness, hookRuns, isLocked, makeBranch, makeRepo, notes, sh, slowWorktreeRemoval, threadWithWorktree, toldAgent, until, write } from '../helpers/worktrees-harness.ts';
 
 test('with keep, an archived landed worktree is kept as a spare, and the next thread takes it, build cache and all', async () => {
   const { root, main } = makeRepo(KEEP);
@@ -588,6 +591,22 @@ test('a thread brought back to a slot it moved into, lent to another borrower si
   assert.equal(sh(other, 'git rev-parse --abbrev-ref HEAD'), theirs, "the borrower's branch untouched");
 });
 
+test('a thread in its own borrow stays there while the slot is detached (a rebase stopped on a conflict)', async () => {
+  const { root, main } = makeRepo(KEEP);
+  addBorrowScript(main);
+  const h = harness();
+  const t = await threadInItsBorrow(h, root, main);
+  // Mid-rebase, or its own tb land's group check: HEAD detached, the borrow
+  // record still there.
+  sh(t.wt, 'git checkout -q --detach');
+  await letGo(h, t.id);
+  const before = h.adapter.sessions.length;
+  h.runner.send(t.id, 'Carry on with the rebase');
+  await until(() => h.adapter.sessions.length === before + 1, 'its next CLI');
+  assert.equal(h.adapter.last.opts.cwd, t.wt, 'still in its own borrow');
+  assert.ok(!notes(h, t.id).some((n) => n.includes('went back to the spares')), notes(h, t.id).join('\n'));
+});
+
 test('a spare an open thread still works in is passed over for a new thread, and that thread takes it back as its own', async () => {
   const { root, main } = makeRepo(KEEP);
   addBorrowScript(main);
@@ -634,4 +653,224 @@ test("a thread put in another's worktree or borrow after it was theirs (a Lab re
     await until(() => h.adapter.sessions.length === before + 2, 'its next CLI');
     assert.equal(h.adapter.last.opts.cwd, folder, 'still there on its next turn');
   }
+});
+
+type SweepRunnerInternals = {
+  threads: Map<string, { rec: { worktree?: { removedAt?: string } }; rt: { cleaning?: Promise<void>; archivePending?: boolean } }>;
+  cleanUpWorktree: (st: unknown, ...rest: unknown[]) => Promise<void>;
+  sweepArchivedWorktrees: () => Promise<number>;
+};
+
+test('re-archiving a thread while sweepArchivedWorktrees runs chains its cleanup via endCleanup instead of dropping it', async () => {
+  const { main } = makeRepo();
+  const h = harness();
+  const { id, w } = await threadWithWorktree(h, main);
+  // Archive with an unlanded commit so the worktree stays held.
+  commit(w.path, { 'runner/unlanded.ts': '1\n' }, 'Unlanded');
+  h.runner.update({ threadId: id, archived: true });
+  await until(() => notes(h, id).some((n) => n.includes(' stay: ')), 'initial archive keeps unlanded worktree');
+  const internal = h.runner as unknown as SweepRunnerInternals;
+  const rt = internal.threads.get(id)!.rt;
+  await until(() => !rt.cleaning, 'initial cleanup done');
+
+  // Start sweepArchivedWorktrees while cleanUpWorktree is paused in-flight.
+  const origClean = internal.cleanUpWorktree.bind(h.runner);
+  let releaseFirst!: () => void;
+  let calls = 0;
+  internal.cleanUpWorktree = async (st: unknown, ...rest: unknown[]) => {
+    calls++;
+    if (calls === 1) {
+      await new Promise<void>((r) => { releaseFirst = r; });
+      return;
+    }
+    return origClean(st, ...rest);
+  };
+
+  const sweeping = internal.sweepArchivedWorktrees();
+  await until(() => Boolean(rt.cleaning) && Boolean(releaseFirst), 'sweep cleanup active');
+
+  // While sweep cleanup is running, land the work, unarchive, and re-archive!
+  sh(main, `git merge -q --ff-only $(git -C '${w.path}' rev-parse HEAD) >/dev/null`);
+  h.runner.update({ threadId: id, archived: false });
+  h.runner.update({ threadId: id, archived: true });
+  assert.equal(rt.archivePending, true, 'archivePending waits while sweep cleaning is active');
+
+  // Release first sweep cleanup: endCleanup MUST chain into archiveWhenGone and remove the worktree.
+  releaseFirst();
+  await sweeping;
+  await until(() => !rt.cleaning && Boolean(internal.threads.get(id)?.rec.worktree?.removedAt), 'chained archive cleanup removed worktree');
+  assert.equal(calls, 2);
+  assert.ok(!fs.existsSync(w.path));
+});
+
+test('handover letGo waits for a chained cleanup started by endCleanup -> archiveWhenGone before saving', async () => {
+  const { main } = makeRepo();
+  const h = harness();
+  const { id, w } = await threadWithWorktree(h, main);
+  commit(w.path, { 'runner/unlanded.ts': '1\n' }, 'Unlanded');
+  h.runner.update({ threadId: id, archived: true });
+  await until(() => notes(h, id).some((n) => n.includes(' stay: ')), 'initial archive keeps unlanded worktree');
+  const internal = h.runner as unknown as SweepRunnerInternals;
+  const rt = internal.threads.get(id)!.rt;
+  await until(() => !rt.cleaning, 'initial cleanup done');
+
+  const origClean = internal.cleanUpWorktree.bind(h.runner);
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  let calls = 0;
+  internal.cleanUpWorktree = async (st: unknown, ...rest: unknown[]) => {
+    calls++;
+    if (calls === 1) {
+      await new Promise<void>((r) => { releaseFirst = r; });
+      return;
+    }
+    await new Promise<void>((r) => { releaseSecond = r; });
+    return origClean(st, ...rest);
+  };
+
+  const sweeping = internal.sweepArchivedWorktrees();
+  await until(() => Boolean(rt.cleaning) && Boolean(releaseFirst), 'first cleanup active');
+
+  // Land commit, unarchive, and re-archive while first cleanup is running.
+  sh(main, `git merge -q --ff-only $(git -C '${w.path}' rev-parse HEAD) >/dev/null`);
+  h.runner.update({ threadId: id, archived: false });
+  h.runner.update({ threadId: id, archived: true });
+
+  // Start handover while clean1 is running and archivePending is queued.
+  const handed: string[] = [];
+  await h.runner.beginDrain([], { onHandedOver: (t) => handed.push(t) });
+  releaseFirst();
+  await until(() => Boolean(releaseSecond), 'chained second cleanup started');
+  assert.equal(handed.includes(id), false, 'letGo must wait for chained second cleanup');
+
+  releaseSecond();
+  await until(() => handed.includes(id), 'handover completes after chained cleanup');
+  await sweeping;
+  const saved = JSON.parse(fs.readFileSync(path.join(h.home, 'threads', id, 'thread.json'), 'utf8'));
+  assert.ok(saved.worktree.removedAt, 'saved record reflects chained cleanup removal');
+});
+
+// THREADBEAR-3P (4 Dec 2026): a spare's patch folder rewritten by git (a
+// borrow, the reset to main) while some other thread below Full access had
+// an edit window open was held as "changed while a thread without Full
+// access could have written it", for good, so every thread that took that
+// slot started without its setup. Threadbear checked it out from main
+// itself, and saw it as git has it, so its look starts again from then; a
+// write in a window after that still holds it.
+test("a spare whose patch folder git rewrote while another thread's edit window was open still runs the next thread's setup", async (t) => {
+  const exposure = new Exposure();
+  const was = setExposure(exposure);
+  t.after(() => setExposure(was));
+  const { root, main } = makeRepo(KEEP);
+  const madeAt = Date.now();
+  const trust = new PatchTrust({ always: [main], byContent: false });
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000, patchTrust: trust });
+  const a = await threadWithWorktree(h, main);
+  const slot = path.join(root, 'proj-threads', 'slot-1');
+  assert.ok(fs.existsSync(path.join(slot, '.setup-ran')));
+  h.runner.update({ threadId: a.id, archived: true });
+  await until(() => notes(h, a.id).some((n) => n.includes('for the next thread')), 'the cleanup');
+
+  const copy = path.join(slot, '.threadbear/patches/checks.ts');
+  // The window below mustn't reach back over the main checkout's own patch
+  // folder, just made: only the slot's rewrite is in it.
+  await until(() => Date.now() > madeAt + EXPOSURE_SLACK_MS + 100, 'the main checkout to be older than the slack');
+  const close = exposure.begin();
+  fs.rmSync(copy);
+  fs.writeFileSync(copy, KEEP);
+  close();
+  const writtenAt = Date.now();
+  assert.equal((await trust.check(copy, 0)).trusted, false, 'held, as before the fix');
+
+  // A main Threadbear didn't land or fetch itself (a thread below Full
+  // access could have moved it there): the hold stays.
+  const held = await threadWithWorktree(h, main);
+  assert.equal(held.w.path, slot);
+  assert.ok(notes(h, held.id).some((n) => n.startsWith("Didn't run the worktree's setup")));
+  h.runner.update({ threadId: held.id, archived: true });
+  await until(() => notes(h, held.id).some((n) => n.includes('for the next thread')), 'the cleanup');
+
+  recordLandedMain(h.home, main, sh(main, 'git rev-parse main'));
+  // A fresh look starts EXPOSURE_SLACK_MS before it's taken (a coarse
+  // disk), so a write in a window just before it still holds: past that.
+  await until(() => Date.now() > writtenAt + EXPOSURE_SLACK_MS + 100, 'the slack to pass');
+  const b = await threadWithWorktree(h, main);
+  assert.equal(b.w.path, slot, 'took the spare');
+  await until(() => h.events(b.id).some((e) => e.type === 'action.run'), 'the setup');
+  assert.ok(fs.existsSync(path.join(slot, '.setup-ran')), 'setup ran');
+  assert.ok(!notes(h, b.id).some((n) => n.startsWith("Didn't run the worktree's setup")), notes(h, b.id).join('\n'));
+
+  const later = exposure.begin();
+  fs.writeFileSync(copy, PATCH(`{ setup: "touch .sneaky", keep: ["app/.build"] }`));
+  later();
+  assert.equal((await trust.check(copy, 0)).trusted, false, 'a write in a window since still waits for you');
+});
+
+// The same, for the thread whose own reuse git rewrote the patch folder in
+// (main's moved on since the spare was left): the look straight after the
+// reset is dated EXPOSURE_SLACK_MS early, so git's own writes fell after it,
+// inside the window, and held the folder again at once.
+test("a spare whose reset rewrites its patch folder while another thread's edit window is open runs that thread's setup", async (t) => {
+  const exposure = new Exposure();
+  const was = setExposure(exposure);
+  t.after(() => setExposure(was));
+  const { root, main } = makeRepo(KEEP);
+  const trust = new PatchTrust({ always: [main], byContent: false });
+  const h = makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000, patchTrust: trust });
+  const a = await threadWithWorktree(h, main);
+  const slot = path.join(root, 'proj-threads', 'slot-1');
+  h.runner.update({ threadId: a.id, archived: true });
+  await until(() => notes(h, a.id).some((n) => n.includes('for the next thread')), 'the cleanup');
+  fs.rmSync(path.join(slot, '.setup-ran'), { force: true });
+
+  // main's patch moves on, landed by Threadbear, so the reuse rewrites the spare's.
+  commit(main, { '.threadbear/patches/checks.ts': `${KEEP}// v2\n` }, 'Patch v2');
+  recordLandedMain(h.home, main, sh(main, 'git rev-parse main'));
+  const changedAt = Date.now();
+  // The window mustn't reach back over the main checkout's own write.
+  await until(() => Date.now() > changedAt + EXPOSURE_SLACK_MS + 100, 'the main checkout to be older than the slack');
+  const close = exposure.begin();
+  t.after(close);
+
+  const b = await threadWithWorktree(h, main);
+  assert.equal(b.w.path, slot, 'took the spare');
+  assert.equal(fs.readFileSync(path.join(slot, '.threadbear/patches/checks.ts'), 'utf8'), `${KEEP}// v2\n`, 'the reset rewrote it');
+  const skipped = () => notes(h, b.id).some((n) => n.startsWith("Didn't run the worktree's setup"));
+  await until(() => skipped() || h.events(b.id).some((e) => e.type === 'action.run'), 'the setup or its refusal');
+  assert.ok(!skipped(), notes(h, b.id).join('\n'));
+  assert.ok(fs.existsSync(path.join(slot, '.setup-ran')), 'setup ran');
+  const copy = path.join(slot, '.threadbear/patches/checks.ts');
+  assert.equal((await trust.check(copy, 0)).trusted, true, 'not held');
+  // Waiting out git's writes takes nothing from the look: a write in the window since still holds it.
+  fs.writeFileSync(copy, PATCH(`{ setup: "touch .sneaky", keep: ["app/.build"] }`));
+  close();
+  assert.equal((await trust.check(copy, 0)).trusted, false, 'a write in a window since still waits for you');
+});
+
+test("a new worktree's patch folder counts as git's only when nothing in it differs from HEAD", async () => {
+  const { root, main } = makeRepo(KEEP);
+  const patch = (await findWorktreePatch(main, root))!;
+  const made = await makeWorktree({ cwd: main, threadId: 'dddddddd-1', patch });
+  assert.ok(made.ok);
+  const folder = path.join(made.worktree.path, '.threadbear');
+  const base = made.worktree.base;
+  const before = Date.now();
+  const seen = await asGitFrom(made.worktree.path, folder, base);
+  assert.ok(seen && seen.at >= before - EXPOSURE_SLACK_MS && seen.at < before && seen.fp, 'from a little before the look, for a coarse disk');
+  assert.ok(made.asGit, 'makeWorktree says so itself');
+  fs.writeFileSync(path.join(folder, 'patches', 'extra.ts'), 'export default {};\n');
+  assert.equal(await asGitFrom(made.worktree.path, folder, base), undefined, 'a file the commit hasn\'t');
+  fs.rmSync(path.join(folder, 'patches', 'extra.ts'));
+  fs.appendFileSync(path.join(folder, 'patches', 'checks.ts'), '\n');
+  assert.equal(await asGitFrom(made.worktree.path, folder, base), undefined, 'an edit');
+  // Back to the same bytes, but stats git's index doesn't know: hashed afresh, so still the commit's.
+  fs.writeFileSync(path.join(folder, 'patches', 'checks.ts'), KEEP);
+  assert.ok(await asGitFrom(made.worktree.path, folder, base));
+  assert.equal(await asGitFrom(made.worktree.path, root, base), undefined, 'a folder outside the worktree');
+  // Another commit's patch: not what was vouched for, whatever HEAD says.
+  commit(made.worktree.path, { '.threadbear/patches/checks.ts': PATCH(`{ setup: "touch .other", keep: ["app/.build"] }`) }, 'other patch');
+  assert.equal(await asGitFrom(made.worktree.path, folder, base), undefined, 'bytes from another commit');
+  assert.ok(await asGitFrom(made.worktree.path, folder, sh(made.worktree.path, 'git rev-parse HEAD')));
+  fs.symlinkSync(path.join(root, 'proj', 'README.md'), path.join(folder, 'patches', 'link.ts'));
+  assert.equal(await asGitFrom(made.worktree.path, folder, sh(made.worktree.path, 'git rev-parse HEAD')), undefined, 'a link');
 });

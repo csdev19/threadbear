@@ -33,7 +33,7 @@ Feature: The Runners panel
 
   # The Swift app's cards move by a real drag, which its scripts can't make
   # without the real pointer (AGENTS.md, "Tests that need the real screen").
-  @runners.panel @swift-pending
+  @runners.panel
   Scenario: Dragging a runner's card changes the order
     When I open the Runners panel
     And I drag "mac-mini" onto "laptop" in the Runners panel
@@ -44,7 +44,7 @@ Feature: The Runners panel
   # code it ends on comes back from the clipboard. The Swift app is frozen
   # and never had it. At CI's Mac window size the login's buttons are below
   # the panel's fold, so a press scrolls to them as a person would.
-  @runners.panel @swift-pending
+  @runners.panel
   Scenario: A year-long token for another runner's login
     Given the window is 1024 by 675 points
     When I open the Runners panel
@@ -53,9 +53,31 @@ Feature: The Runners panel
     When I press "Make a year-long token for alex@example.com on mac-mini" in the Runners panel
     Then the Runners panel shows "  Approve it in your browser, press Copy code on the page it ends on, then Paste code." under "mac-mini"
     And the app opened the claude.ai page for that token
-    When I copy "abc123#SomeoneElsesState0000"
+    When I copy "abcdefgh123#SomeoneElsesState0000"
     And I press "Send the code you copied from the page to that runner" in the Runners panel
     Then the Runners panel shows "  That isn't the code from this page." under "mac-mini"
-    When I copy "abc123#MockState0123456789abcdef"
+    When I copy "abcdefgh123#MockState0123456789abcdef"
     And I press "Send the code you copied from the page to that runner" in the Runners panel
     Then the Runners panel shows "  Year-long token made." under "mac-mini"
+
+  # Another runner can use this Mac's Claude logins: the switch sends the ones
+  # with year-long tokens there, sealed to that runner's key, and keeps them
+  # up to date; off takes them back off. The click shows at once and takes no
+  # more clicks until this Mac's runner says how it went. The Swift app is
+  # frozen and never had it.
+  @runners.panel
+  Scenario: Using this Mac's Claude logins on another runner
+    Given the window is 1024 by 675 points
+    And the runner holds shared logins
+    When I open the Runners panel
+    And I open mac-mini's details in the Runners panel
+    Then the Runners panel shows "Use this Mac's Claude logins: off" under "mac-mini"
+    When I press "Send this Mac's Claude logins with year-long tokens to mac-mini" in the Runners panel
+    Then the Runners panel shows "Use this Mac's Claude logins: on (busy)" under "mac-mini"
+    And the Runners panel shows "  Sending this Mac's logins…" under "mac-mini"
+    When the runner lets the shared logins through
+    Then the Runners panel shows "Use this Mac's Claude logins: on" under "mac-mini"
+    And the Runners panel shows "  From this Mac: me@example.com" under "mac-mini"
+    And the Runners panel shows "  Signed in there already: alex@example.com" under "mac-mini"
+    When I press "Take this Mac's Claude logins off mac-mini" in the Runners panel
+    Then the Runners panel shows "Use this Mac's Claude logins: off" under "mac-mini"

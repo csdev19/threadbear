@@ -1,10 +1,9 @@
-// Paging a card of several asks, as the desktop does it so both decide the
-// same way for the same card. Pure, so it can be tested.
+// Paging a card of several asks, matching desktop's composer_card.rs so both
+// decide the same way for the same card. Pure, so it can be unit tested.
 
 type PagedAsk = { action: string; why?: string; options?: string[]; optionNotes?: string[]; reply?: string };
 
-// The desktop's measures, in points (composer_card.rs, mod metrics; BODY_LINE
-// from style.rs).
+// Desktop measures in points (composer_card.rs mod metrics; BODY_LINE from style.rs).
 const HEADING = 20;
 const HEADING_SPACING = 6;
 const ASK_BEFORE = 12;
@@ -19,7 +18,7 @@ const WIDTH_CHARS = 95;
 const PAGED_OVER = 240;
 
 // An ask's paragraph, action then why (ask_paragraph): a full stop goes
-// between them unless the action already ends a sentence. The desktop also
+// between them unless the action already ends a sentence. Desktop also
 // escapes a leading markdown marker, one character the estimate ignores.
 function paragraph(a: PagedAsk): string {
   const action = a.action
@@ -35,7 +34,7 @@ function paragraph(a: PagedAsk): string {
 }
 
 // Whether the card is too tall to show every ask at once (is_paged). The web
-// ask has no "where" line, so that term is left out.
+// ask has no "where" line, so that term is omitted.
 export function isPaged(asks: PagedAsk[]): boolean {
   if (asks.length < 2) return false;
   let height = HEADING + HEADING_SPACING;

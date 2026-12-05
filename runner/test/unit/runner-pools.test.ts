@@ -8,13 +8,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FakeAccounts, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
+import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { readRunnerJson, writeRunnerJson } from '../../src/config.ts';
-import type { Account, Pool } from '../../src/protocol.ts';
+import type { Account, ModelChoice, Pool, Provider } from '../../src/protocol.ts';
 import { RpcError } from '../../src/protocol.ts';
+import { MODEL_LIST_TIMEOUT_MS } from '../../src/adapters/types.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
-import type { UsageReading } from '../../src/usage.ts';
+import { UsageStore, type UsageReading } from '../../src/usage.ts';
+import { Scheduler } from '../../src/schedules.ts';
+import { nullLogger } from '../../src/log.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT, type SignInSink, type UsageSink } from '../../src/runner.ts';
 
 const MIN = 60_000;
@@ -31,7 +34,7 @@ function room(pct: number, resetsIn?: number, blocked = false): Account['usage']
   };
 }
 
-function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; experiments?: Record<string, boolean> } = {}) {
+function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; experiments?: Record<string, boolean>; recordRefusal?: boolean; adapters?: Record<string, FakeAdapter> } = {}) {
   const fake = new FakeAccounts(o.accounts ?? withCodex());
   const records: [string, UsageReading][] = [];
   const usage: UsageSink = { record: (id, r) => void records.push([id, r]) };
@@ -41,7 +44,7 @@ function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; 
   const signIn: SignInSink = {
     noteRefused: (id) => {
       signInLog.push(`refused ${id}`);
-      fake.base = fake.base.map((a) => (a.id === id ? { ...a, signedOut: true } : a));
+      if (o.recordRefusal !== false) fake.base = fake.base.map((a) => (a.id === id ? { ...a, signedOut: true } : a));
     },
     noteWorked: (id) => void signInLog.push(`worked ${id}`),
     onChange: () => () => {},
@@ -53,6 +56,7 @@ function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; 
     accounts: fake,
     usage,
     signIn,
+    ...(o.adapters ? { adapters: o.adapters } : {}),
     copyTranscript: (fc, tc, f, t, sid) => (copies.push([fc, tc, f, t, sid]), o.copy ?? true),
   });
   const setUsage = (id: string, usage: Account['usage']) => {
@@ -120,6 +124,894 @@ test("a mixed pool's new thread goes on the provider the picker's pick was under
   assert.equal(h.runner.create({ text: 'z', provider: 'codex' }).thread.provider, 'claude');
 });
 
+function listedLogin(id: string, provider: Provider, models?: ModelChoice[], pct = 90): Account {
+  return { id, provider, title: id, configDir: `/tmp/${id}`, ...(models ? { models } : {}), usage: room(pct) };
+}
+
+function modelChoice(id: string, model = id): ModelChoice {
+  return { id, model, title: id };
+}
+
+function fableRoom(pct: number): NonNullable<Account['usage']> {
+  const general = room(90)!;
+  return { ...general, windows: [...general.windows, { kind: 'weekly_model', title: 'Weekly Fable', remainingPercent: pct, resetsAt: new Date(START + 60 * MIN).toISOString() }] };
+}
+
+test('an opted-in schedule skips the exhausted Fable quota on overlapping Claude catalogs', () => {
+  const models = [modelChoice('fable', 'claude-fable-5-2'), modelChoice('opus', 'claude-opus-5-5')];
+  const accounts = ['first', 'second'].map((id) => ({ ...listedLogin(id, 'claude', models), usage: fableRoom(0) }));
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: accounts.map((a) => a.id) }] });
+  h.cfg.defaults.models = { claude: 'opus' };
+  h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(h.adapter.last.opts.model, 'opus');
+  h.cfg.defaults.models = { claude: 'fable' };
+  h.runner.create({ text: 'Second weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(h.adapter.last.opts.model, 'opus', 'the configured default cannot send it straight back to exhausted Fable');
+});
+
+test('an opted-in schedule can switch models on its existing login after Fable alone runs dry', async () => {
+  const models = [modelChoice('fable', 'claude-fable-5-2'), modelChoice('opus', 'claude-opus-5-5')];
+  const accounts = [{ ...listedLogin('first', 'claude', models), usage: fableRoom(80) }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  h.cfg.defaults.models = { claude: 'opus' };
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.adapter.last.init();
+  h.setUsage('first', fableRoom(0));
+  limit(h.adapter.last);
+  await tick();
+  assert.equal(h.runner.get(thread.id).model, 'opus');
+  assert.equal(h.adapter.last.opts.model, 'opus');
+  assert.equal(h.records.some(([, r]) => r.blocked), false, 'Fable cannot exhaust the whole login');
+});
+
+test("a scheduled fallback can use the CLI default without retrying an unlisted configured model", () => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('opus')]), defaultModel: 'opus' }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  h.cfg.defaults.models = { claude: 'fable' };
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(h.adapter.last.opts.model, undefined);
+  assert.match(notes(h, thread.id).join('\n'), /unavailable in the schedule's pool/);
+  assert.doesNotMatch(notes(h, thread.id).join('\n'), /isn't a Claude model/);
+});
+
+test('a scheduled fallback can use the CLI default after a stale model limit has reset', () => {
+  const usage = fableRoom(0);
+  usage.windows.at(-1)!.resetsAt = new Date(START - MIN).toISOString();
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('opus')]), usage }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  h.cfg.defaults.models = {};
+  h.cfg.defaults.model = undefined;
+  h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(h.adapter.last.opts.model, undefined);
+});
+
+test('a scheduled fallback waits for a login that can run once its general quota resets', () => {
+  const usage = room(0, 10)!;
+  const accounts = [
+    { ...listedLogin('dead', 'claude', [modelChoice('fable')]), signedOut: true },
+    { ...listedLogin('opus-only', 'claude', [modelChoice('opus')]), usage: { ...usage, windows: [...usage.windows, { kind: 'weekly_model' as const, title: 'Weekly Opus', remainingPercent: 0, resetsAt: new Date(START + 60 * MIN).toISOString() }] } },
+    { ...listedLogin('codex-main', 'codex', [modelChoice('gpt-6-luna')]), usage },
+  ];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: accounts.map((a) => a.id) }] });
+  h.cfg.defaults.models = { claude: 'opus', codex: 'gpt-6-luna' };
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(thread.accountId, 'codex-main');
+});
+
+for (const status of ['signedOut', 'planEnded'] as const) test(`an opted-in schedule waits on a usable login when the Fable login is ${status}`, async () => {
+  const accounts = [
+    { ...listedLogin('dead', 'claude', [modelChoice('fable')]), [status]: true },
+    { ...listedLogin('limited', 'claude', [modelChoice('opus')]), usage: room(0, 10) },
+  ];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: accounts.map((a) => a.id) }] });
+  h.cfg.defaults.models = { claude: 'opus' };
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(thread.accountId, 'limited');
+  assert.equal(h.adapter.sessions.length, 0);
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.accountId, 'limited');
+  h.setUsage('limited', room(90));
+  h.clock.advance(11 * MIN);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(h.adapter.last.opts.model, 'opus');
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`an opted-in schedule prefers Fable and falls back to ${provider} when it runs dry`, async (t) => {
+  const accounts = [
+    listedLogin('claude-fable', 'claude', [modelChoice('fable')]),
+    listedLogin('claude-other', 'claude', [modelChoice('opus')], provider === 'claude' ? 90 : 0),
+    listedLogin('codex-main', 'codex', [modelChoice('gpt-6-luna')]),
+    listedLogin('claude-outside', 'claude', [modelChoice('fable')]),
+  ];
+  const h = poolHarness({ accounts, pools: [
+    { id: 'main', title: 'Main', accountIds: ['claude-fable', 'claude-other', 'codex-main'] },
+    { id: 'other', title: 'Other', accountIds: ['claude-outside'] },
+  ] });
+  h.cfg.defaults.models = { claude: 'opus', codex: 'gpt-6-luna' };
+  const sched = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  sched.start();
+  t.after(() => sched.stop());
+  const sc = await sched.create({ text: 'Write the weekly review', cron: '@weekly', poolId: 'main', provider: 'claude', model: 'fable' });
+  await sched.update({ scheduleId: sc.id, modelFallback: true });
+  const run = async () => {
+    const result = await sched.runNow(sc.id);
+    assert.ok(result.threadId);
+    return result.threadId;
+  };
+  const first = await run();
+  assert.equal(h.adapter.last.opts.account.id, 'claude-fable');
+  assert.equal(h.adapter.last.opts.model, 'fable');
+  h.adapter.last.init();
+  limit(h.adapter.last);
+  await tick();
+  const expectedAccount = provider === 'claude' ? 'claude-other' : 'codex-main';
+  const expectedModel = provider === 'claude' ? 'opus' : 'gpt-6-luna';
+  const fallback = provider === 'claude' ? h.adapter : h.codex;
+  assert.equal(h.runner.get(first).accountId, expectedAccount);
+  assert.equal(fallback.last.opts.model, expectedModel);
+
+  const next = await run();
+  assert.equal(h.runner.get(next).accountId, expectedAccount);
+  assert.equal(fallback.last.opts.model, expectedModel);
+  assert.equal(sched.find(sc.id).model, 'fable', 'each run starts from the same preference');
+
+  await sched.update({ scheduleId: sc.id, modelFallback: false });
+  assert.equal(h.runner.get(await run()).accountId, 'claude-fable', 'an exact schedule cannot spill to another model');
+
+  h.setUsage('claude-other', room(0));
+  h.setUsage('codex-main', room(0));
+  await sched.update({ scheduleId: sc.id, modelFallback: true });
+  const waiting = h.runner.get(await run());
+  assert.equal(waiting.accountId, 'claude-fable');
+  assert.equal(waiting.model, 'fable', 'keep the preference if nobody in the pool can start');
+});
+
+test('a preferred scheduled model falls back after an auth refusal even if the account still looks signed in', async () => {
+  const accounts = [
+    listedLogin('claude-fable', 'claude', [modelChoice('fable')]),
+    listedLogin('codex-main', 'codex', [modelChoice('gpt-6-luna')]),
+  ];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: accounts.map((account) => account.id) }], recordRefusal: false });
+  const { thread } = h.runner.create({ text: 'Write the weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, 'Sign in required', { errorKind: 'auth' });
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'codex-main');
+});
+
+function opusLimit() {
+  const general = room(90, 7 * 24 * 60)!;
+  return { ...general, windows: [...general.windows, { kind: 'weekly_model' as const, title: 'Weekly Opus', remainingPercent: 0, resetsAt: new Date(START + 5 * MIN).toISOString() }] };
+}
+
+test('a deferred schedule prompt stays within its original permission ceiling', async (t) => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({
+    text: 'Weekly review', at: new Date(START + MIN).toISOString(), poolId: 'main',
+    model: 'fable', modelFallback: true, permissionMode: 'ask',
+  });
+  h.clock.advance(MIN);
+  await tick();
+  const threadId = scheduler.find(schedule.id).lastRun?.threadId;
+  assert.ok(threadId);
+  assert.ok(h.runner.get(threadId).waitingForRoom);
+  assert.equal(h.store.load(threadId)?.queue[0]?.ceiling, 'ask');
+  h.runner.update({ threadId, permissionMode: 'full' });
+  h.clock.advance(60 * MIN);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 0);
+  assert.equal(h.runner.get(threadId).needsYou, true);
+});
+
+for (const legacy of [false, true]) test(`a Full scheduled prompt ${legacy ? 'without its original ceiling is held' : 'keeps its ceiling'} across restart`, async () => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true, permissionMode: 'full' });
+  if (legacy) {
+    const record = h.store.load(thread.id)!;
+    delete record.scheduleStartCeiling;
+    h.store.save(record);
+  }
+  const restarted = h.restart();
+  restarted.clock.advance(61 * MIN);
+  await tick();
+  assert.equal(restarted.adapter.sessions.length, legacy ? 0 : 1);
+  if (legacy) assert.equal(restarted.runner.get(thread.id).needsYou, true);
+});
+
+for (const model of ['claude-fable-5-2', 'fable']) test(`a schedule waits for general room on ${model} while the catalog is unavailable`, async () => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable', 'claude-fable-5-2')]), defaultModel: 'opus' }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model, modelFallback: true });
+  h.adapter.last.init(undefined, 'claude-fable-5-2');
+  h.fake.base = accounts.map(a => ({ ...a, models: undefined }));
+  const opus = { ...opusLimit().windows[1], resetsAt: new Date(START + 7 * 24 * 60 * MIN).toISOString() };
+  h.setUsage('first', { ...room(0, 10)!, windows: [...room(0, 10)!.windows, opus] });
+  limit(h.adapter.last);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 11 * MIN).toISOString());
+  h.setUsage('first', { ...room(90)!, windows: [...room(90)!.windows, opus] });
+  h.clock.advance(11 * MIN);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(h.runner.get(thread.id).model, model);
+  assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
+});
+
+test('an opted-in schedule honors a timed five-hour block ahead of a later weekly reset', async () => {
+  const usage = { ...room(90)!, windows: [
+    { kind: 'weekly' as const, title: 'Weekly', remainingPercent: 90, resetsAt: new Date(START + 7 * 24 * 60 * MIN).toISOString() },
+    fableRoom(90).windows[1],
+  ] };
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, "You've hit your 5-hour limit", { errorKind: 'usageLimit' });
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 31 * MIN).toISOString());
+  h.clock.advance(31 * MIN);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
+});
+
+test('a repeating schedule skips every tick while its previous prompt waits for quota', async (t) => {
+  const exhausted = fableRoom(0);
+  exhausted.windows[1].resetsAt = new Date(START + 210 * MIN).toISOString();
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: exhausted }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({ text: 'Hourly review', cron: '0 * * * *', timezone: 'UTC', poolId: 'main', model: 'fable', modelFallback: true });
+  for (let i = 0; i < 3; i++) {
+    h.clock.advance(60 * MIN);
+    await tick();
+    assert.equal(h.runner.list().length, 1);
+  }
+  assert.equal(scheduler.find(schedule.id).lastRun?.outcome, 'skipped');
+  h.clock.advance(31 * MIN);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 1);
+  h.clock.advance(29 * MIN);
+  await tick();
+  assert.equal(h.runner.list().length, 1, 'the resumed run is still going');
+});
+
+test('a quiet scheduled check does not lose track of a resumed run', async (t) => {
+  const exhausted = fableRoom(0);
+  exhausted.windows[1].resetsAt = new Date(START + 150 * MIN).toISOString();
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: exhausted }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  let checks = 0;
+  const scheduler = new Scheduler({
+    runner: h.runner, home: h.home, clock: h.clock, log: nullLogger,
+    runCheck: async () => ({ ok: true, output: ++checks === 2 ? '' : `News ${checks}` }),
+  });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({
+    text: 'Hourly review', check: 'look', cron: '0 * * * *', timezone: 'UTC',
+    poolId: 'main', model: 'fable', modelFallback: true,
+  });
+  h.clock.advance(60 * MIN);
+  await tick();
+  assert.equal(h.runner.list().length, 1);
+  const firstId = h.runner.list()[0].id;
+  // While the deferred run waits for room, the next tick skips without running the check.
+  h.clock.advance(60 * MIN);
+  await tick();
+  const deferredSkip = scheduler.find(schedule.id).lastRun;
+  assert.equal(deferredSkip?.outcome, 'skipped');
+  assert.equal(deferredSkip?.threadId, firstId);
+  assert.equal(checks, 1);
+  h.clock.advance(31 * MIN);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 1);
+  h.clock.advance(29 * MIN);
+  await tick();
+  assert.equal(h.runner.list().length, 1);
+  assert.equal(h.adapter.sessions.length, 1);
+  // Finish the thread, then run a genuinely quiet check (clearing lastRun.threadId).
+  h.adapter.last.init();
+  h.adapter.last.result();
+  await tick();
+  h.clock.advance(60 * MIN);
+  await tick();
+  const quiet = scheduler.find(schedule.id).lastRun;
+  assert.equal(quiet?.outcome, 'skipped');
+  assert.equal(quiet?.threadId, undefined);
+  assert.equal(checks, 2);
+  // Resuming the thread after a quiet check is still tracked as active.
+  h.runner.send(firstId, 'Follow-up');
+  await tick();
+  h.clock.advance(60 * MIN);
+  await tick();
+  assert.equal(h.runner.list().length, 1);
+  assert.equal(checks, 2);
+  assert.equal(scheduler.find(schedule.id).lastRun?.threadId, firstId);
+});
+
+test('archiving the latest scheduled run does not make an older turn the latest run', async (t) => {
+  const accounts = [listedLogin('first', 'claude', [modelChoice('fable')])];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({
+    text: 'Hourly review', cron: '0 * * * *', timezone: 'UTC', poolId: 'main', model: 'fable', modelFallback: true,
+  });
+  h.clock.advance(60 * MIN);
+  await tick();
+  h.adapter.last.init();
+  h.clock.advance(MIN);
+  const { threadId } = await scheduler.runNow(schedule.id);
+  assert.ok(threadId);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  await tick();
+  h.runner.update({ threadId, archived: true });
+  h.clock.advance(59 * MIN);
+  await tick();
+  assert.equal(scheduler.find(schedule.id).lastRun?.outcome, 'sent');
+  assert.equal(h.adapter.sessions.length, 3);
+});
+
+for (const change of ['model', 'cross-provider pool'] as const) test(`a deferred prompt rechecks quota after a ${change} change`, async () => {
+  const usage = opusLimit();
+  usage.windows.push(fableRoom(0).windows[1]);
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable'), modelChoice('opus')]), usage },
+    { ...listedLogin('codex', 'codex', [modelChoice('gpt-6-luna')]), usage: room(0, 10) },
+  ];
+  const h = poolHarness({ accounts, pools: [
+    { id: 'main', title: 'Main', accountIds: ['first'] },
+    { id: 'codex', title: 'Codex', accountIds: ['codex'] },
+  ] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.runner.update({ threadId: thread.id, ...(change === 'model' ? { model: 'opus' } : { poolId: 'codex' }) });
+  assert.equal(h.adapter.sessions.length + h.codex.sessions.length, 0);
+  const minutes = change === 'model' ? 6 : 11;
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + minutes * MIN).toISOString());
+  if (change === 'cross-provider pool') h.setUsage('codex', room(90));
+  h.clock.advance(minutes * MIN);
+  await tick();
+  const adapter = change === 'model' ? h.adapter : h.codex;
+  assert.equal(adapter.sessions.length, 1);
+  if (change === 'model') assert.equal(adapter.last.opts.model, 'opus');
+});
+
+test('an explicitly selected picker model remains subject to its own quota without the catalog', async () => {
+  const usage = opusLimit();
+  usage.windows.push(fableRoom(0).windows[1]);
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable'), modelChoice('opus')]), defaultModel: 'opus', usage }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.runner.update({ threadId: thread.id, model: 'fable' });
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 61 * MIN).toISOString());
+  h.fake.base = accounts.map(a => ({ ...a, models: undefined }));
+  const updated = fableRoom(0);
+  updated.windows[1].resetsAt = new Date(START + 120 * MIN).toISOString();
+  h.setUsage('first', updated);
+  h.clock.advance(61 * MIN);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 0);
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 121 * MIN).toISOString());
+  h.clock.advance(60 * MIN);
+  await tick();
+  assert.equal(h.adapter.last.opts.model, 'fable');
+});
+
+for (const removal of ['unqueue', 'delete'] as const) test(`removing a deferred prompt by ${removal} releases the next message`, async (t) => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({ text: 'Weekly review', cron: '@weekly', poolId: 'main', model: 'fable', modelFallback: true });
+  const { threadId, turnId } = await scheduler.runNow(schedule.id);
+  assert.ok(threadId && turnId);
+  h.runner.send(threadId, 'Actually check Y');
+  h.setUsage('first', fableRoom(90));
+  if (removal === 'unqueue') assert.equal(h.runner.unqueue(threadId, turnId), true);
+  else await scheduler.delete(schedule.id);
+  await tick();
+  assert.equal(h.runner.get(threadId).waitingForRoom, undefined);
+  assert.deepEqual(userMessages(h, threadId).map(e => e.text), ['Actually check Y']);
+});
+
+for (const mode of ['pool', 'new pinned login', 'confirm agent pin'] as const) test(`a user move to a ${mode} releases an earlier agent hold`, async () => {
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) },
+    listedLogin('second', 'claude', [modelChoice('fable')]),
+    listedLogin('third', 'claude', [modelChoice('fable')]),
+  ];
+  const h = poolHarness({ accounts, pools: accounts.map(a => ({ id: a.id, title: a.title, accountIds: [a.id] })) });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'first', model: 'fable', modelFallback: true });
+  h.runner.update({ threadId: thread.id, ...(mode === 'confirm agent pin' ? { accountId: 'third' } : { poolId: 'second' }), byAgent: true });
+  assert.equal(h.adapter.sessions.length, 0);
+  const destination = mode === 'pool' ? { poolId: 'third' } : mode === 'new pinned login'
+    ? { poolId: null, accountId: 'third' } : { accountId: 'third' };
+  h.runner.update({ threadId: thread.id, ...destination });
+  await tick();
+  assert.equal(h.adapter.last.opts.account.id, 'third');
+  assert.deepEqual(userMessages(h, thread.id).map(e => e.text), ['Weekly review']);
+});
+
+test('a scheduled run can wait out a peer quota after auth fails on its fallback model', async () => {
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable'), modelChoice('opus')]), usage: fableRoom(80) },
+    { ...listedLogin('peer', 'claude', [modelChoice('opus')]), usage: room(0, 10) },
+  ];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: accounts.map((a) => a.id) }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.adapter.last.init();
+  h.setUsage('first', fableRoom(0));
+  limit(h.adapter.last);
+  await tick();
+  assert.equal(h.adapter.last.opts.model, 'opus');
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, 'Sign in required', { errorKind: 'auth' });
+  await tick();
+  assert.deepEqual(h.runner.get(thread.id).waitingForRoom, { accountId: 'peer', until: new Date(START + 11 * MIN).toISOString() });
+  h.setUsage('peer', room(90));
+  h.clock.advance(11 * MIN);
+  await tick();
+  assert.equal(h.adapter.last.opts.account.id, 'peer');
+});
+
+test('auth recovery waits for a signed-in peer’s model quota', async () => {
+  const accounts = [
+    listedLogin('first', 'claude', [modelChoice('fable')]),
+    { ...listedLogin('peer', 'claude', [modelChoice('opus')]), defaultModel: 'opus', usage: opusLimit() },
+  ];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: accounts.map((a) => a.id) }] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, 'Sign in required', { errorKind: 'auth' });
+  await tick();
+  assert.deepEqual(h.runner.get(thread.id).waitingForRoom, { accountId: 'peer', until: new Date(START + 6 * MIN).toISOString() });
+  h.clock.advance(6 * MIN);
+  await tick();
+  assert.equal(h.adapter.last.opts.account.id, 'peer');
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+});
+
+test('a schedule holds its original prompt until the only usable login’s model quota resets', async () => {
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable')]), signedOut: true },
+    { ...listedLogin('peer', 'claude', [modelChoice('opus')]), defaultModel: 'opus', usage: opusLimit() },
+  ];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: accounts.map((a) => a.id) }] });
+  const { thread, turnId } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(h.adapter.sessions.length, 0);
+  assert.deepEqual(h.runner.get(thread.id).waitingForRoom, { accountId: 'peer', until: new Date(START + 6 * MIN).toISOString() });
+  const restarted = h.restart();
+  assert.equal(restarted.adapter.sessions.length, 0);
+  assert.deepEqual(restarted.runner.get(thread.id).waitingForRoom, h.runner.get(thread.id).waitingForRoom);
+  restarted.clock.advance(6 * MIN);
+  await tick();
+  assert.equal(restarted.adapter.last.opts.account.id, 'peer');
+  assert.deepEqual(userMessages(restarted, thread.id).map((e) => [e.turnId, e.text]), [[turnId, 'Weekly review']]);
+  assert.equal(h.records.some(([, reading]) => reading.blocked), false);
+});
+
+test('a scheduled run can use the known CLI default while the catalog and configured default are unavailable', async () => {
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(80), defaultModel: 'claude-sonnet-5-5' },
+  ];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  h.cfg.defaults.models = { claude: 'opus' };
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.adapter.last.init();
+  h.fake.base = accounts.map((a) => ({ ...a, models: undefined, usage: { ...fableRoom(0), windows: [...fableRoom(0).windows, opusLimit().windows[1]] } }));
+  limit(h.adapter.last);
+  await tick();
+  assert.equal(h.adapter.sessions.length, 2);
+  assert.equal(h.adapter.last.opts.model, undefined, 'use the login’s known Sonnet default');
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+});
+
+test('moving a quota-deferred run to a pool with room sends its queued prompt', async () => {
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) },
+    listedLogin('second', 'claude', [modelChoice('fable')]),
+  ];
+  const h = poolHarness({ accounts, pools: [
+    { id: 'main', title: 'Main', accountIds: ['first'] },
+    { id: 'other', title: 'Other', accountIds: ['second'] },
+  ] });
+  const { thread, turnId } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(h.adapter.sessions.length, 0);
+  h.runner.update({ threadId: thread.id, poolId: 'other' });
+  await tick();
+  assert.equal(h.adapter.last.opts.account.id, 'second');
+  assert.deepEqual(userMessages(h, thread.id).map(e => [e.turnId, e.text]), [[turnId, 'Weekly review']]);
+});
+
+for (const stale of [false, true]) test(`deleting a new-thread schedule takes back its deferred prompt across restart${stale ? ' with a stale record' : ''}`, async (t) => {
+  const accounts = [{ ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) }];
+  const h = poolHarness({ accounts, pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({ text: 'Weekly review', cron: '@weekly', poolId: 'main', model: 'fable', modelFallback: true });
+  const { threadId } = await scheduler.runNow(schedule.id);
+  assert.ok(threadId);
+  assert.ok(h.runner.get(threadId).waitingForRoom);
+  const before = h.store.load(threadId)!;
+  await scheduler.delete(schedule.id);
+  if (stale) h.store.save(before);
+  const restarted = h.restart();
+  restarted.clock.advance(61 * MIN);
+  await tick();
+  assert.equal(restarted.runner.get(threadId).waitingForRoom, undefined);
+  assert.equal(restarted.adapter.sessions.length, 0);
+});
+
+for (const change of ['message', 'paused', 'unpool', 'pin same', 'agent pin', 'agent pin same', 'agent pool move'] as const) {
+  test(`a deferred schedule keeps its prompt in order on ${change}`, async () => {
+    const accounts = [
+      { ...listedLogin('first', 'claude', [modelChoice('opus')]), defaultModel: 'opus', usage: opusLimit() },
+      listedLogin('second', 'claude', [modelChoice('opus')]),
+    ];
+    const h = poolHarness({ accounts, pools: [
+      { id: 'main', title: 'Main', accountIds: ['first'] },
+      { id: 'other', title: 'Other', accountIds: ['second'] },
+    ] });
+    const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+    if (change === 'paused') h.runner.update({ threadId: thread.id, carryOnAtReset: false });
+    if (change === 'unpool') h.runner.update({ threadId: thread.id, poolId: null });
+    if (change === 'pin same') h.runner.update({ threadId: thread.id, accountId: 'first' });
+    if (change === 'agent pin') h.runner.update({ threadId: thread.id, accountId: 'second', byAgent: true });
+    if (change === 'agent pin same') h.runner.update({ threadId: thread.id, accountId: 'first', byAgent: true });
+    if (change === 'agent pool move') h.runner.update({ threadId: thread.id, poolId: 'other', byAgent: true });
+    assert.equal(h.adapter.sessions.length, 0);
+    if (change === 'message') {
+      h.runner.send(thread.id, 'One more thing');
+      assert.equal(h.adapter.sessions.length, 0);
+      h.clock.advance(6 * MIN);
+    } else {
+      h.setUsage('first', room(90));
+      h.runner.send(thread.id, 'One more thing');
+    }
+    await tick();
+    assert.deepEqual(userMessages(h, thread.id).map(e => e.text), ['Weekly review']);
+    h.adapter.last.init();
+    h.adapter.last.result();
+    await tick();
+    assert.deepEqual(userMessages(h, thread.id).map(e => e.text), ['Weekly review', 'One more thing']);
+  });
+}
+
+test('an agent move does not release a deferred prompt with an older message behind it', async () => {
+  const accounts = [
+    { ...listedLogin('first', 'claude', [modelChoice('fable')]), usage: fableRoom(0) },
+    listedLogin('second', 'claude', [modelChoice('fable')]),
+  ];
+  const h = poolHarness({ accounts, pools: [
+    { id: 'main', title: 'Main', accountIds: ['first'] },
+    { id: 'other', title: 'Other', accountIds: ['second'] },
+  ] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.runner.send(thread.id, 'Queued earlier');
+  h.runner.update({ threadId: thread.id, poolId: 'other', byAgent: true });
+  assert.equal(h.adapter.sessions.length, 0);
+  h.runner.send(thread.id, 'Go ahead');
+  assert.equal(h.adapter.last.opts.account.id, 'second');
+  assert.deepEqual(userMessages(h, thread.id).map(e => e.text), ['Weekly review']);
+});
+
+test('a fallback uses the model reported by the active CLI to recognise a separate limit', async () => {
+  const h = poolHarness({
+    accounts: [listedLogin('first', 'claude')],
+    pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }],
+  });
+  h.fake.learn = () => false;
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  h.adapter.last.init(undefined, 'claude-opus-5-5');
+  h.setUsage('first', opusLimit());
+  limit(h.adapter.last);
+  await tick();
+  assert.equal(h.records.some(([, reading]) => reading.blocked), false);
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 6 * MIN).toISOString());
+});
+
+test('a scheduled start waits for both quotas before switching from an exhausted CLI default', async () => {
+  const models = [modelChoice('opus'), modelChoice('sonnet')];
+  const modelWindows = [
+    { ...opusLimit().windows[1], resetsAt: new Date(START + 10 * MIN).toISOString() },
+    { kind: 'weekly_model' as const, title: 'Weekly Sonnet', remainingPercent: 0, resetsAt: new Date(START + 2 * MIN).toISOString() },
+  ];
+  const account = { ...listedLogin('first', 'claude', models), defaultModel: 'opus' };
+  const h = poolHarness({ accounts: [account], pools: [{ id: 'main', title: 'Main', accountIds: ['first'] }] });
+  h.setUsage('first', { ...room(0, 4)!, windows: [...room(0, 4)!.windows, ...modelWindows] });
+  const { thread } = h.runner.create({ text: 'Weekly review', origin: 'schedule', poolId: 'main', model: 'fable', modelFallback: true });
+  assert.equal(h.adapter.sessions.length, 0);
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.until, new Date(START + 5 * MIN).toISOString());
+  h.setUsage('first', { ...room(90)!, windows: [...room(90)!.windows, ...modelWindows] });
+  h.clock.advance(5 * MIN);
+  await tick();
+  assert.equal(h.adapter.last.opts.model, 'sonnet');
+  assert.match(notes(h, thread.id).at(-1)!, /opus is unavailable on first.*uses sonnet/i);
+});
+
+test('deleting a schedule during a model probe prevents its first thread from starting', async (t) => {
+  const open = new FakeAdapter('opencode');
+  let finishProbe!: (models: ModelChoice[]) => void;
+  open.models = () => new Promise((resolve) => { finishProbe = resolve; });
+  const h = makeHarness(undefined, { pools: [{ id: 'main', title: 'Main', accountIds: ['open'] }] }, {
+    adapters: { opencode: open },
+    accounts: new FakeAccounts([{ ...listedLogin('open', 'opencode'), usage: room(0, 10) }]),
+  });
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  scheduler.start();
+  t.after(() => scheduler.stop());
+  const schedule = await scheduler.create({ text: 'Weekly review', cron: '@weekly', poolId: 'main', model: 'unknown-model', modelFallback: true });
+  const running = scheduler.runNow(schedule.id);
+  await tick();
+  assert.ok(finishProbe);
+  assert.equal(h.runner.list().length, 0);
+  await scheduler.delete(schedule.id);
+  finishProbe([modelChoice('unknown-model')]);
+  await assert.rejects(running, /schedule was deleted/);
+  assert.equal(h.runner.list().length, 0);
+});
+
+test('a named model uses the login listing it even when another login of that provider has more room', () => {
+  const cases = [
+    ['codex', 'gpt-luna', 'gpt-sol'],
+    ['claude', 'claude-fable', 'claude-opus'],
+    ['grok', 'grok-4.7', 'grok-4.5'],
+    ['antigravity', 'gemini-pro', 'gemini-flash'],
+    ['opencode', 'gpt-open', 'open/other'],
+  ] as const;
+  for (const [provider, wanted, other] of cases) {
+    const adapter = new FakeAdapter(provider);
+    const h = makeHarness(undefined, {}, {
+      adapters: { [provider]: adapter },
+      accounts: new FakeAccounts([
+        listedLogin('more-room', provider, [modelChoice(other)]),
+        listedLogin('unknown-list', provider),
+        listedLogin('offers-model', provider, [modelChoice(wanted)], 35),
+      ]),
+    });
+    const thread = h.runner.create({ text: 'Start', model: wanted }).thread;
+    assert.equal(thread.accountId, 'offers-model', provider);
+    assert.equal(thread.poolId, provider);
+    assert.equal(thread.model, wanted);
+    assert.equal(adapter.last.opts.model, wanted);
+  }
+});
+
+test('an OpenCode pool or picker hint disambiguates model ids shared with direct logins', () => {
+  const gpt = modelChoice('gpt-shared');
+  const claude = modelChoice('claude-shared');
+  const open = new FakeAdapter('opencode');
+  const h = makeHarness(undefined, { pools: [
+    { id: 'mixed', title: 'Mixed', accountIds: ['claude', 'codex', 'open'] },
+    { id: 'open', title: 'Open', accountIds: ['open'] },
+  ] }, {
+    adapters: { claude: new FakeAdapter(), codex: new FakeAdapter('codex'), opencode: open },
+    accounts: new FakeAccounts([
+      listedLogin('claude', 'claude', [claude]),
+      listedLogin('codex', 'codex', [gpt]),
+      listedLogin('open', 'opencode', [claude, gpt]),
+    ]),
+  });
+  for (const [choice, direct] of [[gpt, 'codex'], [claude, 'claude']] as const) {
+    assert.equal(h.runner.create({ text: 'Mobile', model: choice.id }).thread.accountId, direct);
+    for (const selection of [{ poolId: 'open' }, { poolId: 'mixed', provider: 'opencode' as const }, { accountId: 'open' }]) {
+      const thread = h.runner.create({ text: 'Mac', model: choice.id, ...selection }).thread;
+      assert.equal(thread.accountId, 'open');
+      assert.equal(thread.model, choice.id);
+      assert.equal(open.last.opts.model, choice.id);
+    }
+  }
+  h.runner.noteRanDry('open');
+  const outOfRoom = h.runner.create({ text: 'Mac', poolId: 'mixed', provider: 'opencode', model: gpt.id }).thread;
+  assert.equal(outOfRoom.accountId, 'open', 'the first turn keeps the chosen provider when there is no matching login with room');
+  assert.equal(open.last.opts.model, gpt.id);
+});
+
+test('an implicit model pick can leave a pool of the right provider that has no login offering it', () => {
+  const h = poolHarness({
+    accounts: [listedLogin('default', 'codex', [modelChoice('gpt-default')]), listedLogin('elsewhere', 'codex', [modelChoice('gpt-special')])],
+    pools: [
+      { id: 'default', title: 'Default', accountIds: ['default'] },
+      { id: 'elsewhere', title: 'Elsewhere', accountIds: ['elsewhere'] },
+    ],
+  });
+  const thread = h.runner.create({ text: 'Start', model: 'gpt-special' }).thread;
+  assert.equal(thread.poolId, 'elsewhere');
+  assert.equal(thread.accountId, 'elsewhere');
+  assert.equal(thread.model, 'gpt-special');
+  const named = h.runner.create({ text: 'Start', poolId: 'default', model: 'gpt-special' }).thread;
+  assert.equal(named.poolId, 'default');
+  assert.equal(named.accountId, 'default');
+  assert.equal(named.model, undefined);
+});
+
+test('model selection keeps folder and pool order, skips out-of-room matches and honors an explicit pool', () => {
+  const cwd = tmpDir();
+  const wanted = modelChoice('fable', 'claude-fable-full');
+  const regular = listedLogin('regular', 'claude', [wanted], 60);
+  const folder = listedLogin('folder', 'claude', [wanted], 10);
+  const noModel = listedLogin('no-model', 'claude', [modelChoice('sonnet')]);
+  const otherProvider = listedLogin('codex', 'codex', [modelChoice('gpt-sol')]);
+  const h = poolHarness({
+    accounts: [regular, folder, noModel, otherProvider],
+    pools: [
+      { id: 'regular', title: 'Regular', accountIds: ['no-model', 'regular'] },
+      { id: 'folder', title: 'Folder', accountIds: ['no-model', 'codex', 'folder'], folders: [cwd] },
+      { id: 'also', title: 'Also', accountIds: ['regular'] },
+    ],
+  });
+  writeRunnerJson(h.home, { defaults: { poolId: 'also' } });
+  const request = { text: 'Start', cwd, model: wanted.model };
+  assert.equal(h.runner.create(request).thread.poolId, 'folder', 'folder wins over saved pool and room elsewhere');
+  assert.equal(h.adapter.last.opts.account.id, 'folder');
+  h.setUsage('folder', room(0, 30, true));
+  const startsElsewhere = h.runner.create(request).thread;
+  assert.equal(startsElsewhere.poolId, 'regular', 'the first other eligible pool wins');
+  assert.equal(startsElsewhere.accountId, 'regular');
+  const stays = h.runner.create({ ...request, poolId: 'folder' }).thread;
+  assert.equal(stays.poolId, 'folder');
+  assert.equal(stays.accountId, 'folder', 'the first turn keeps the only match in the named pool');
+  assert.equal(h.adapter.last.opts.account.id, 'folder');
+  assert.equal(h.adapter.last.opts.model, wanted.model);
+});
+
+test('matching logins keep room and last-used preference, including when a login signs out', () => {
+  const wanted = modelChoice('claude-fable');
+  const first = listedLogin('first', 'claude', [wanted], 40);
+  const preferred = listedLogin('preferred', 'claude', [wanted], 40);
+  const mostRoom = listedLogin('most-room', 'claude', [wanted], 90);
+  const h = poolHarness({ accounts: [first, preferred, { ...mostRoom, signedOut: true }] });
+  writeRunnerJson(h.home, { defaults: { accountId: 'preferred' } });
+  const request = { text: 'Start', model: wanted.id };
+  assert.equal(h.runner.create(request).thread.accountId, 'preferred');
+  h.setUsage('preferred', room(0.5));
+  assert.equal(h.runner.create(request).thread.accountId, 'first');
+});
+
+test('unlisted native models try an unprobed login before falling back to the pool default', () => {
+  const cold = listedLogin('cold', 'codex', undefined, 20);
+  const warm = listedLogin('warm', 'codex', [modelChoice('gpt-listed')]);
+  const h = poolHarness({ accounts: [...withCodex().filter((a) => a.provider === 'claude'), warm, cold] });
+  const request = { text: 'Start', model: 'gpt-before-probe' };
+  const first = h.runner.create(request).thread;
+  assert.equal(first.accountId, 'cold');
+  assert.equal(first.model, 'gpt-before-probe');
+  h.fake.base = h.fake.base.map((a) => a.id === 'cold' ? { ...a, models: [modelChoice('gpt-different')] } : a);
+  const fallback = h.runner.create(request).thread;
+  assert.equal(fallback.accountId, 'claude-main');
+  assert.equal(fallback.model, undefined);
+  assert.match(notes(h, fallback.id)[0], /gpt-before-probe isn't a Claude model/);
+});
+
+test('a cold OpenCode list defers ambiguous names and retries a failed probe without creating a thread', async () => {
+  const open = new FakeAdapter('opencode');
+  let finishProbe!: (models: ModelChoice[]) => void;
+  let probes = 0;
+  open.models = async () => {
+    if (++probes === 1) throw new Error('CLI not ready');
+    return new Promise((resolve) => { finishProbe = resolve; });
+  };
+  const claude = new FakeAdapter();
+  const codex = new FakeAdapter('codex');
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude, codex, opencode: open },
+    accounts: new FakeAccounts([
+      listedLogin('claude', 'claude', [modelChoice('opus', 'claude-open')]),
+      listedLogin('claude-cold', 'claude'),
+      listedLogin('codex', 'codex', [modelChoice('gpt-other')]),
+      listedLogin('open', 'opencode'),
+    ]),
+  });
+  await tick();
+  const requests = ['gpt-open', 'claude-open', 'claude-cold-open'].map((model) => ({ text: 'Start', model }));
+  const starts = [...requests, { ...requests[0], accountId: 'open' }].map((request) => h.runner.createAfterModelProbe(request));
+  await tick();
+  assert.equal(probes, 2);
+  assert.equal(h.runner.list().length, 0);
+  assert.equal(claude.sessions.length + codex.sessions.length + open.sessions.length, 0);
+  finishProbe(requests.map(({ model }) => modelChoice(model)));
+  const created = await Promise.all(starts);
+  assert.deepEqual(created.map(({ thread }) => thread.accountId), ['open', 'open', 'open', 'open']);
+  assert.deepEqual(created.map(({ thread }) => thread.model), [...requests.map((r) => r.model), requests[0].model]);
+  assert.equal(open.sessions.length, 4);
+});
+
+test('a create waits for the OpenCode deadline before returning busy without a thread', async () => {
+  const open = new FakeAdapter('opencode');
+  open.models = async () => new Promise(() => {});
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude: new FakeAdapter(), opencode: open },
+    accounts: new FakeAccounts([listedLogin('claude', 'claude'), listedLogin('open', 'opencode')]),
+  });
+  const create = h.runner.createAfterModelProbe({ text: 'Start', model: 'gpt-open' });
+  let failed = false;
+  const rejects = assert.rejects(create, (e: RpcError) => {
+    failed = true;
+    return e.code === -32020 && /model lists/.test(e.message);
+  });
+  await tick();
+  assert.equal(failed, false);
+  h.clock.advance(MODEL_LIST_TIMEOUT_MS);
+  await rejects;
+  assert.equal(h.runner.list().length, 0);
+  assert.equal(open.sessions.length, 0);
+});
+
+test('a successfully fetched empty list offers no models', () => {
+  const h = poolHarness({
+    accounts: [listedLogin('empty', 'codex', []), listedLogin('cold', 'codex', undefined, 10)],
+  });
+  const thread = h.runner.create({ text: 'Start', model: 'gpt-unlisted' }).thread;
+  assert.equal(thread.accountId, 'cold');
+  const pinned = h.runner.create({ text: 'Start', accountId: 'empty', model: 'gpt-unlisted' }).thread;
+  assert.equal(pinned.model, undefined);
+});
+
+test('an unlisted ACP model is never passed through to Claude', () => {
+  const grok = new FakeAdapter('grok');
+  const accounts = new FakeAccounts([listedLogin('claude', 'claude'), listedLogin('grok', 'grok')]);
+  const h = makeHarness(undefined, {}, { adapters: { claude: new FakeAdapter(), grok }, accounts });
+  const request = { text: 'Start', model: 'grok-4' };
+  assert.throws(() => h.runner.create(request), /model lists/);
+  const pinned = h.runner.create({ ...request, accountId: 'claude' }).thread;
+  assert.equal(pinned.model, undefined);
+  accounts.learn('grok', { models: [modelChoice(request.model)] });
+  assert.equal(h.runner.create(request).thread.accountId, 'grok');
+  accounts.learn('grok', { models: [] });
+  const stale = h.runner.create(request).thread;
+  assert.equal(stale.accountId, 'claude');
+  assert.equal(stale.model, undefined);
+  assert.match(notes(h, stale.id)[0], /grok-4 isn't a Claude model/);
+});
+
+test('an exact picker id beats a resolved alias on a login of the same provider', () => {
+  const h = poolHarness({ accounts: [
+    listedLogin('alias', 'codex', [modelChoice('gpt-mini', 'gpt-special')]),
+    listedLogin('exact', 'codex', [modelChoice('gpt-special', 'gpt-special-version')], 20),
+  ] });
+  const thread = h.runner.create({ text: 'Start', model: 'gpt-special' }).thread;
+  assert.equal(thread.accountId, 'exact');
+  assert.equal(h.codex.last.opts.model, 'gpt-special');
+});
+
+test('an unpooled login can run a named model after pooled matches are considered', () => {
+  const model = modelChoice('gpt-special');
+  const h = poolHarness({
+    accounts: [
+      listedLogin('pooled', 'codex', [model]),
+      listedLogin('unpooled', 'codex', [model]),
+      { ...listedLogin('noted', 'codex', [model]), note: 'Work only' },
+      { ...listedLogin('signed-out', 'codex', [model]), signedOut: true },
+    ],
+    pools: [{ id: 'default', title: 'Default', accountIds: ['pooled'] }],
+  });
+  const request = { text: 'Start', model: model.id };
+  assert.equal(h.runner.create(request).thread.accountId, 'pooled');
+  h.fake.learn('pooled', { models: [modelChoice('gpt-other')] });
+  const thread = h.runner.create(request).thread;
+  assert.equal(thread.accountId, 'unpooled');
+  assert.equal(thread.poolId, undefined);
+  assert.equal(thread.model, model.id);
+  assert.equal(h.runner.create({ ...request, poolId: 'default' }).thread.accountId, 'pooled');
+  h.cfg.pools = [{ id: 'empty', title: 'Empty', accountIds: ['gone'] }];
+  assert.equal(h.runner.create(request).thread.accountId, 'unpooled', 'works when there are no usable pools');
+  h.cfg.pools = [{ id: 'default', title: 'Default', accountIds: ['pooled'] }];
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'unpooled');
+  assert.equal(h.runner.create(request).thread.accountId, 'pooled', 'respects signed-out and work-only logins');
+});
+
 test("a folder named in a pool's folders starts its threads there; a named pool is remembered", () => {
   const convex = tmpDir();
   const pools: Pool[] = [
@@ -166,6 +1058,127 @@ test('before a turn: a login under the minimum moves the thread, carrying the tr
   assert.equal(n[1], 'Resumed the session on main@example.com, with the whole conversation.');
   assert.equal(h.runner.get(thread.id).accountId, 'claude-main');
   assert.equal(h.runner.get(thread.id).poolId, 'claude', 'still a pool thread');
+});
+
+test('before a later turn, an explicit picker id moves only to a login offering that picker id', async () => {
+  const wanted = modelChoice('gpt-special', 'gpt-special-version');
+  const h = poolHarness({ accounts: [
+    listedLogin('initial', 'codex', [wanted]),
+    listedLogin('alias', 'codex', [modelChoice('gpt-mini', wanted.id)], 80),
+    listedLogin('matching', 'codex', [wanted], 40),
+  ] });
+  const { thread } = h.runner.create({ text: 'Start', model: wanted.id });
+  h.codex.last.init();
+  h.codex.last.result();
+  h.setUsage('initial', room(0));
+  h.runner.send(thread.id, 'Next');
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'matching');
+  assert.equal(h.codex.last.opts.model, wanted.id);
+});
+
+test('an explicit OpenCode model waits through a usage limit and restart while Codex has room', async () => {
+  const open = new FakeAdapter('opencode');
+  const codex = new FakeAdapter('codex');
+  const id = 'gpt-shared';
+  const accounts = new FakeAccounts([
+    listedLogin('codex', 'codex', [modelChoice(id)]),
+    { ...listedLogin('open', 'opencode', [modelChoice(id)]), usage: room(80, 60) },
+  ]);
+  const h = makeHarness(undefined, { pools: [{ id: 'mix', title: 'Mix', accountIds: ['codex', 'open'] }] }, {
+    adapters: { codex, opencode: open }, accounts,
+  });
+  const thread = h.runner.create({ text: 'Start', poolId: 'mix', provider: 'opencode', model: id }).thread;
+  open.last.init();
+  accounts.base[1] = { ...accounts.base[1], usage: room(0, 60, true) };
+  limit(open.last);
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'open');
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.accountId, 'open');
+  assert.equal(codex.sessions.length, 0);
+  h.runner.flush();
+  const restarted = h.restart();
+  restarted.clock.advance(62 * MIN);
+  await tick();
+  assert.equal(restarted.runner.get(thread.id).accountId, 'open');
+  assert.ok(restarted.runner.get(thread.id).waitingForRoom);
+  accounts.base[1] = { ...accounts.base[1], usage: room(90) };
+  restarted.runner.accountsChanged();
+  restarted.clock.advance(31 * MIN);
+  await tick();
+  assert.equal(restarted.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(restarted.runner.get(thread.id).accountId, 'open');
+  assert.equal(open.last.opts.model, id);
+  assert.equal(codex.sessions.length, 0);
+});
+
+test('a refused Claude login skips logins missing its explicit model', async () => {
+  const wanted = modelChoice('claude-special');
+  const h = poolHarness({ accounts: [
+    listedLogin('initial', 'claude', [wanted]),
+    listedLogin('unsupported', 'claude', [modelChoice('sonnet')], 80),
+    listedLogin('matching', 'claude', [wanted], 40),
+  ] });
+  const { thread } = h.runner.create({ text: 'Start', model: wanted.id });
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, 'Sign in required', { errorKind: 'auth' });
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'matching');
+  assert.equal(h.adapter.last.opts.model, wanted.id);
+});
+
+for (const action of ['send', 'limit', 'auth'] as const) {
+  for (const selection of ['create', 'update'] as const) {
+    test(`an Opus choice made at ${selection} before catalogs load still moves after ${action}`, async () => {
+      const h = poolHarness({ accounts: [
+        listedLogin('initial', 'claude'),
+        listedLogin('resolved-only', 'claude', undefined, 80),
+        listedLogin('matching', 'claude', undefined, 40),
+      ] });
+      const thread = h.runner.create({ text: 'Start', ...(selection === 'create' ? { model: 'opus' } : {}) }).thread;
+      h.adapter.last.init();
+      if (selection === 'update') h.runner.update({ threadId: thread.id, model: 'opus' });
+      const opus = modelChoice('opus', 'claude-opus-4-6');
+      h.runner.learnAccount('initial', { models: [opus] });
+      h.runner.learnAccount('resolved-only', { models: [modelChoice('other-picker-id', 'opus')] });
+      h.runner.learnAccount('matching', { models: [opus] });
+      if (action === 'send') {
+        h.adapter.last.result();
+        h.setUsage('initial', room(0));
+        h.runner.send(thread.id, 'Next');
+      } else if (action === 'limit') {
+        limit(h.adapter.last);
+      } else {
+        h.adapter.last.result('failed', undefined, 'Sign in required', { errorKind: 'auth' });
+      }
+      await tick();
+      assert.equal(h.runner.get(thread.id).accountId, 'matching');
+      assert.equal(h.adapter.last.opts.model, 'opus');
+    });
+  }
+}
+
+test('choosing a model on an existing pool thread changes login, and clearing it restores default spillover', async () => {
+  const wanted = modelChoice('gpt-special');
+  const h = poolHarness({
+    accounts: [
+      listedLogin('general', 'codex', [modelChoice('gpt-general')]),
+      listedLogin('special', 'codex', [wanted], 40),
+    ],
+  });
+  const { thread } = h.runner.create({ text: 'Start' });
+  h.codex.last.init();
+  h.codex.last.result();
+  await tick();
+  const selected = h.runner.update({ threadId: thread.id, model: wanted.id }).thread;
+  assert.equal(selected.accountId, 'special');
+  assert.equal(selected.model, wanted.id);
+  h.runner.update({ threadId: thread.id, model: null });
+  h.setUsage('special', room(0));
+  h.runner.send(thread.id, 'Next');
+  await tick();
+  assert.equal(h.runner.get(thread.id).accountId, 'general');
+  assert.equal(h.codex.last.opts.model, undefined);
 });
 
 test('before a turn: a failed copy falls back to the handoff note; a login with room stays put', async () => {
@@ -321,6 +1334,124 @@ test('a turn that hits the limit marks the login, moves and carries on; the carr
   assert.equal(h.adapter.last.opts.account.id, 'claude-3');
 });
 
+// The runner with a real UsageStore on its clock, the logins' usage read
+// from it, for what the store makes of the runner's readings.
+function storeHarness() {
+  const dataDir = tmpDir();
+  let store: UsageStore | undefined;
+  const fake = new FakeAccounts();
+  const listed = fake.list.bind(fake);
+  fake.list = () =>
+    listed().map((a) => {
+      const usage = store?.usageFor(a);
+      return usage ? { ...a, usage } : a;
+    });
+  const usage: UsageSink = { record: (id, r) => store!.record(id, r), blockedUntil: (id) => store!.blockedUntil(id) };
+  const h = makeHarness(tmpDir(), {}, { accounts: fake, usage });
+  store = new UsageStore({ limitsFile: path.join(dataDir, 'limits.json'), dataDir, clock: h.clock, log: nullLogger });
+  return { h, store, fake, blocked: (id: string) => store.usageFor(fake.get(id)!)?.blocked };
+}
+
+// F1 in spec/notes/login-pools.md: a rejection with no window stored a block
+// with no end, markRanDry skipped a login already blocked, and a reading
+// while it was dry wiped the end it had. A Claude login is never rechecked,
+// so it stayed out for good.
+test('a Claude block no window explains still ends: at the reset its CLI named, else 30 minutes on', async () => {
+  const { h, store, fake, blocked } = storeHarness();
+  const { thread } = h.runner.create({ text: 'Fix the tests' });
+  const first = thread.accountId;
+  const other = first === 'claude-main' ? 'claude-3' : 'claude-main';
+  const s = h.adapter.last;
+  s.init();
+  // Rejected, no window it could read, but a reset named: it ends then.
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: START + 60 * MIN });
+  limit(s);
+  await tick();
+  assert.equal(store.blockedUntil(first), START + 60 * MIN);
+  // The turn running dry doesn't cut that to its own 30 minutes, here or
+  // through a later reading while it's held out.
+  assert.equal(h.runner.dryUntil(first), START + 60 * MIN);
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil(first), START + 60 * MIN);
+  // Moved, and the carry-on finds the other login out with no reset named:
+  // the documented 30 minutes.
+  const s2 = h.adapter.last;
+  assert.equal(s2.opts.account.id, other);
+  s2.init();
+  s2.out({ kind: 'limits', windows: [], blocked: true });
+  limit(s2);
+  await tick();
+  assert.equal(store.blockedUntil(other), START + 30 * MIN);
+  // Another reading with no end while it's held out keeps that end.
+  s2.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil(other), START + 30 * MIN);
+  assert.equal(blocked(first), true);
+  assert.equal(blocked(other), true);
+  h.clock.advance(61 * MIN);
+  await tick();
+  assert.equal(blocked(first), undefined, 'back at the reset its CLI named');
+  assert.equal(blocked(other), undefined, 'back 30 minutes on');
+  // A block with no end from anywhere else: markRanDry gives it its own.
+  store.record(first, { windows: [], blocked: true });
+  assert.equal(store.blockedUntil(first), undefined);
+  h.runner.markRanDry(fake.get(first)!);
+  assert.equal(store.blockedUntil(first), h.clock.now() + 30 * MIN);
+});
+
+// The end markRanDry takes can be a reset days off, and Claude's login is
+// never rechecked: its own CLI saying it's allowed again brings it back.
+test('a Claude login held out until a named reset days off is back once its CLI says it is allowed', async () => {
+  const { h, store, fake, blocked } = storeHarness();
+  const first = 'claude-3';
+  h.runner.create({ text: 'Fix the tests', accountId: first });
+  const s = h.adapter.last;
+  s.init();
+  const days = START + 6 * 24 * 60 * MIN;
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: days });
+  h.runner.markRanDry(fake.get(first)!);
+  await tick();
+  assert.equal(h.runner.dryUntil(first), days);
+  s.out({ kind: 'limits', windows: [], blocked: false });
+  assert.equal(h.runner.dryUntil(first), undefined);
+  assert.equal(store.blockedUntil(first), undefined);
+  assert.equal(blocked(first), undefined);
+});
+
+// A pinned thread's login isn't marked dry, so each reading sets its end: a
+// later rejection naming no reset cut an end days off to 30 minutes.
+test('a later rejection that names no reset keeps the end an earlier one named', () => {
+  const { h, store } = storeHarness();
+  h.runner.create({ text: 'x', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  const days = START + 6 * 24 * 60 * MIN;
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: days });
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil('claude-3'), days);
+});
+
+// A pinned thread never marks its login (markRanDry is the pool's), so a
+// refusal that named no reset left it blocked with no end: each wait found
+// it still out and waited again, for good.
+test('a pinned thread whose login was refused with no reset named carries on there 30 minutes later', async () => {
+  const { h, store, blocked } = storeHarness();
+  const { thread } = h.runner.create({ text: 'x', accountId: 'claude-3' });
+  assert.equal(thread.poolId, undefined);
+  const s = h.adapter.last;
+  s.init();
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  limit(s);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.accountId, 'claude-3');
+  assert.equal(store.blockedUntil('claude-3'), START + 30 * MIN);
+  h.clock.advance(32 * MIN);
+  await tick();
+  assert.equal(blocked('claude-3'), undefined);
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined, 'not waiting again');
+  assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+});
+
 test('a turn refused as signed out marks the login, moves the pool thread and carries on; a pinned thread stays put (14 Nov)', async () => {
   const h = poolHarness();
   h.setUsage('claude-main', room(80, 300));
@@ -356,22 +1487,91 @@ test('a turn refused as signed out marks the login, moves the pool thread and ca
   assert.equal(h.runner.get(pinned.id).status, 'error');
 });
 
-test('a refused Codex login leaves its pool thread where it is: only Claude refusals are remembered, so a move could bounce for ever', async () => {
+test('a refused Codex login marks signedOut, moves its pool thread to another login, and stops cleanly if every login is signed out', async () => {
   const two: Account = { id: 'codex-2', provider: 'codex', title: 'codex-two@example.com', configDir: '/tmp/codex-two' };
   const pools: Pool[] = [{ id: 'codex', title: 'Codex', accountIds: ['codex-main', 'codex-2'] }];
   const h = poolHarness({ accounts: [...withCodex(), two], pools });
   h.setUsage('codex-main', room(80, 300));
   h.setUsage('codex-2', room(60, 300));
   const { thread } = h.runner.create({ text: 'x', poolId: 'codex' });
-  const was = h.runner.get(thread.id).accountId;
-  const s = h.codex.last;
-  s.init();
-  s.result('failed', undefined, 'Not logged in', { errorKind: 'auth' });
+  const first = h.runner.get(thread.id).accountId;
+  const second = first === 'codex-main' ? 'codex-2' : 'codex-main';
+  const s1 = h.codex.last;
+  s1.init();
+  s1.result('failed', undefined, 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.', { errorKind: 'auth' });
   await tick();
-  assert.equal(h.codex.last, s, 'no carry-on');
-  assert.equal(h.runner.get(thread.id).accountId, was);
+  assert.deepEqual(h.signInLog, [`refused ${first}`]);
+  const s2 = h.codex.last;
+  assert.notEqual(s2, s1, 'moved to the other Codex login');
+  assert.equal(s2.opts.account.id, second);
+  assert.ok(s2.sent[0].text.endsWith(CARRY_ON_SIGNED_OUT));
+  assert.equal(h.runner.get(thread.id).accountId, second);
+  // If the second login is also signed out, it stops cleanly without bouncing back.
+  s2.init();
+  s2.result('failed', undefined, '401 Unauthorized', { errorKind: 'auth' });
+  await tick();
+  assert.deepEqual(h.signInLog, [`refused ${first}`, `refused ${second}`]);
+  assert.equal(h.codex.last, s2, 'no bounce loop when all logins are signed out');
+  assert.equal(h.runner.get(thread.id).accountId, second);
   assert.equal(h.runner.get(thread.id).status, 'error');
-  assert.deepEqual(notes(h, thread.id), []);
+
+  // Even without SignInState recording refusals, failover never bounces A -> B -> A.
+  const hNoSignIn = poolHarness({ accounts: [...withCodex(), two], pools, recordRefusal: false });
+  hNoSignIn.setUsage('codex-main', room(80, 300));
+  hNoSignIn.setUsage('codex-2', room(60, 300));
+  const { thread: t2 } = hNoSignIn.runner.create({ text: 'y', poolId: 'codex' });
+  const a1 = hNoSignIn.codex.last;
+  a1.init();
+  a1.result('failed', undefined, 'Unauthorized', { errorKind: 'auth' });
+  await tick();
+  const a2 = hNoSignIn.codex.last;
+  assert.notEqual(a2, a1);
+  a2.init();
+  a2.result('failed', undefined, 'Unauthorized', { errorKind: 'auth' });
+  await tick();
+  assert.equal(hNoSignIn.codex.last, a2, 'no bounce loop even when SignInState is not tracking refusals');
+  assert.equal(hNoSignIn.runner.get(t2.id).status, 'error');
+
+  // Local slash commands (/model) never talk to the CLI and must not clear a sign-in refusal.
+  const pinned = h.runner.create({ text: 'z', accountId: first }).thread;
+  const p = h.codex.last;
+  p.init();
+  p.result('failed', undefined, 'Unauthorized', { errorKind: 'auth' });
+  await tick();
+  const logBefore = h.signInLog.length;
+  h.runner.send(pinned.id, '/model');
+  await tick();
+  assert.deepEqual(h.signInLog.slice(logBefore), [], 'local command must not call noteWorked');
+});
+
+test('Antigravity usageLimit with relative reset time blocks for that duration and fails over in the pool', async () => {
+  const agy: Account = { id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy' };
+  const claudeAdapter = new FakeAdapter('claude');
+  const codexAdapter = new FakeAdapter('codex');
+  const agyAdapter = new FakeAdapter('antigravity');
+  const pools: Pool[] = [{ id: 'main', title: 'Main', accountIds: ['antigravity-main', 'claude-main'] }];
+  const h = poolHarness({ accounts: [agy, ...withCodex()], pools, adapters: { claude: claudeAdapter, codex: codexAdapter, antigravity: agyAdapter } });
+  const { thread } = h.runner.create({ text: 'nightly retro', poolId: 'main', provider: 'antigravity' });
+  assert.equal(thread.accountId, 'antigravity-main');
+  const s1 = agyAdapter.last;
+  s1.init();
+  const limitMsg = 'antigravity-main is out of Gemini usage, so Gemini stopped before doing anything (Usage Limit Reached: You have reached your current quota for this period. Your limit will reset in 2 days, 17 hours).';
+  s1.result('failed', undefined, limitMsg, { errorKind: 'usageLimit' });
+  await tick();
+  const expectedUntil = h.clock.now() + (2 * 24 + 17) * 3600_000;
+  assert.equal(h.runner.ranDry.get('antigravity-main'), expectedUntil);
+  assert.equal(h.runner.get(thread.id).accountId, 'claude-main');
+  assert.ok(claudeAdapter.last.sent[0].text.endsWith(CARRY_ON_MOVED));
+
+  // Pinned Antigravity thread also honors the message's reset duration for waitingForRoom
+  // even with no prior ranDry or usage windows.
+  h.runner.ranDry.clear();
+  const pinned = h.runner.create({ text: 'pinned retro', accountId: 'antigravity-main' }).thread;
+  const p1 = agyAdapter.last;
+  p1.init();
+  p1.result('failed', undefined, limitMsg, { errorKind: 'usageLimit' });
+  await tick();
+  assert.equal(h.runner.get(pinned.id).waitingForRoom?.until, new Date(expectedUntil + MIN).toISOString());
 });
 
 test('a scheduled run moved off a signed-out login keeps its way back to the archive', async () => {
@@ -873,7 +2073,8 @@ test('spill: with no Claude login left, a mixed pool moves the thread to Codex a
   const h = poolHarness({ pools });
   h.cfg.defaults.models = { codex: 'gpt-6-luna' };
   h.setUsage('claude-3', room(50, 60));
-  const { thread } = h.runner.create({ text: 'x', model: 'claude-opus-5-5' });
+  h.cfg.defaults.model = 'claude-opus-5-5';
+  const { thread } = h.runner.create({ text: 'x' });
   assert.equal(thread.poolId, 'mixed');
   assert.equal(thread.provider, 'claude');
   h.adapter.last.init();
@@ -967,4 +2168,12 @@ test('noted logins get a pool of their own and are never picked for another', ()
   assert.deepEqual(pools.find((p) => p.id === 'work')?.accountIds, ['claude-2']);
   const t = h.runner.create({ text: 'x', poolId: 'claude' }).thread;
   assert.notEqual(t.accountId, 'claude-2');
+});
+
+test('unhinted new threads prefer a main provider while explicit backup providers stay selectable', () => {
+  const h = poolHarness({ pools: [{ id: 'main', title: 'Main', accountIds: ['claude-main', 'codex-main'], backup: { 'claude-main': true } }] });
+  assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x' })?.accountId, 'codex-main');
+  assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x', provider: 'claude' })?.accountId, 'claude-main');
+  h.setUsage('codex-main', room(0, 30, true));
+  assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x' })?.accountId, 'claude-main');
 });
