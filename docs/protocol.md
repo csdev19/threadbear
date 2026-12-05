@@ -49,7 +49,7 @@ It was all this one file once. Work made on that comes across by itself in `tb l
 | [panels.md](protocol/panels.md) | Highlights, Worktrees, Showing panels, The Browser panel, Pull requests, Connectors |
 | [projects.md](protocol/projects.md) | Projects, Tasks, Schedules, Recipes, Habits |
 | [coordinators.md](protocol/coordinators.md) | Project coordinators, Tasks and work items, Handing a project to its coordinator |
-| [runners.md](protocol/runners.md) | Other runners' threads, Other runners' threads through the backend, Asking another runner, Sharing |
+| [runners.md](protocol/runners.md) | Other runners' threads, Other runners' threads through the backend, Asking another runner, Jobs, The job starter, Replies back, Sharing |
 | [moves.md](protocol/moves.md) | Moving a thread to another runner, Sync, Devices |
 | [keys.md](protocol/keys.md) | Runner keys, Virtual runners |
 | [boxes.md](protocol/boxes.md) | Box keys, Box mode, Sandboxed threads (taken out) |

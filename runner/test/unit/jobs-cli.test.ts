@@ -7,7 +7,7 @@ import path from 'node:path';
 import { tmpDir } from '../helpers/fakes.ts';
 import { jobCommand } from '../../src/jobs-cli.ts';
 
-const URL_ = 'https://opulent-moose-249.ap-southeast-2.convex.cloud';
+const URL_ = 'https://dep.convex.cloud';
 
 const JOB = { name: 'fix-pr', target: 'cb921b2447ea', repos: ['acme/api', 'acme/web'], params: { repo: 'repo', pr: 'int' }, mode: 'auto', perHour: 6, brief: 'Fix PR {pr} in {repo}.\nRun the tests first.' } as const;
 const OTHER = { name: 'nightly', target: 'cb921b2447ea', repos: ['acme/api'], params: {}, mode: 'plan', perHour: 1, brief: 'Look over main.' } as const;
