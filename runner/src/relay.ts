@@ -399,6 +399,11 @@ export type RelayDeps = {
   // An in-progress move this runner knows of for a remote thread (main.ts
   // remoteMoving), kept on relayed thread.updated summaries so they don't clear it.
   movingOf?: (threadId: string, runnerId?: string) => RemoteThread['moving'];
+  // Whether this runner's key is the owner's. A runner key with the read tier
+  // (sync.ts mayReadOthers) reads other runners' threads but queues nothing,
+  // and gets no tool output, logins or pools: those fail or say so before the
+  // backend is asked. Left out, the owner's (the backend's refusal is the gate).
+  owner?: () => boolean;
   publish: (n: Notification) => void;
   readPicture?: ReadPicture;
   // Whether an app connection is subscribed to the thread (rpc.ts).
@@ -414,6 +419,9 @@ export type RelayDeps = {
   clock: Clock;
   log: Logger;
 };
+
+// What a runner key with the read tier gets for anything that would write to another Mac.
+export const READS_ONLY_TEXT = "This Mac's key can read other Macs' threads but not start or change anything there. Ask an agent here to use create_thread, which asks the main Mac.";
 
 const RUNNING = new Set(['running', 'starting', 'waiting']);
 const TOOL_NAMES: Record<string, string> = { command: 'Bash', read: 'Read', edit: 'Edit', write: 'Write', search: 'Grep', web: 'WebFetch', task: 'Task' };
@@ -493,7 +501,8 @@ export function relayEvents(threadId: string, rows: RelayRow[], row: RelayThread
         // 4 Dec). The row says its output is kept there, as before it's read.
         const body = onCard(cards, base + 5) || onCard(cards, base + 6) ? undefined : bodies?.get(r.seq);
         if (body?.state === 'withheld') {
-          out.push(env(base + 6, r, { type: 'tool.result', itemId, ok: true, text: `This is kept on ${runnerName}: what this tool read or ran can hold secrets, so its output doesn't go through Convex.`, truncated: false, images: [] }));
+          const text = body.reason === 'readsOnly' ? `This is kept on ${runnerName}: this Mac's key reads other Macs' threads but not what their tools read or ran.` : `This is kept on ${runnerName}: what this tool read or ran can hold secrets, so its output doesn't go through Convex.`;
+          out.push(env(base + 6, r, { type: 'tool.result', itemId, ok: true, text, truncated: false, images: [] }));
         } else if (body?.state === 'text') {
           // The app fills in the row it has from these, by itemId.
           let input: Record<string, unknown> = {};
@@ -791,6 +800,11 @@ export class Relay {
     const s = this.deps.source();
     if (!s) throw new RpcError(ErrorCode.other, "This Mac's runner can't reach other runners through Convex now (sync is off, or Convex hasn't updated yet).");
     return s;
+  }
+
+  // A write to another runner, from a key that may only read (RelayDeps.owner).
+  private mustBeOwner(): void {
+    if (this.deps.owner && !this.deps.owner()) throw new RpcError(ErrorCode.other, READS_ONLY_TEXT);
   }
 
   status(): { watching: number; held: number; reads: number; bytes: number } {
@@ -1737,6 +1751,7 @@ export class Relay {
     // to say it went: it waits for done until then, and only then takes
     // taken as a yes. Still pending at TAKE_MS is queued, as for any send
     // (Codex's review, 8 Nov).
+    this.mustBeOwner();
     const name = this.runnerName(runnerId);
     // `anyway`: the caller has fresher word than the sidebar's list, which
     // stops updating while no app is open (login-share.ts).
@@ -1809,6 +1824,13 @@ export class Relay {
     if (underCard()) return { state: null };
     const held = w.bodies.get(seq);
     if (held) return { state: held.state };
+    // A key that may only read never gets tool output (sync:remoteBody is the
+    // owner's): the row says it stays on the main Mac, and nothing is asked.
+    if (this.deps.owner && !this.deps.owner()) {
+      w.bodies.set(seq, { state: 'withheld', reason: 'readsOnly' });
+      this.emit(w);
+      return { state: 'withheld' };
+    }
     let body: HeldBody = null;
     try {
       body = (await this.read('sync:remoteBody', { threadId: w.threadId, seq })) as HeldBody;
@@ -1844,6 +1866,7 @@ export class Relay {
    * backend until its command is over, so discarding is always safe.
    */
   private async withPictures<T>(runnerId: string, raw: unknown, started: number, run: (images: string[]) => Promise<T>): Promise<T> {
+    this.mustBeOwner();
     if (!Array.isArray(raw) || !raw.length) return run([]);
     const name = this.runnerName(runnerId);
     if (raw.length > MAX_PICTURES) throw new RpcError(ErrorCode.badParams, `At most ${MAX_PICTURES} pictures go to ${name} in one message.`);
@@ -1900,6 +1923,17 @@ export class Relay {
   private unsupported(w: Watch | undefined, what: string): never {
     const name = w ? this.runnerName(w.runnerId) : 'the other runner';
     throw new RpcError(ErrorCode.other, `${what} isn't possible through Convex yet. Do it on ${name}.`);
+  }
+
+  /**
+   * A send to a thread on a runner the caller already knows by id, without the
+   * sidebar index (which after a restart has nothing until an app connects).
+   * The same command threads.send queues; the backend refuses a runner that no
+   * longer has the thread. Throws if it wasn't taken (an offline runner, the
+   * backend away); a command still waiting in the backend counts as sent.
+   */
+  async sendTo(runnerId: string, threadId: string, text: string): Promise<void> {
+    await this.command(runnerId, threadId, 'send', { text });
   }
 
   /** A thread method about another runner's thread (rpc.ts THREAD_METHODS). */
@@ -1999,8 +2033,9 @@ export class Relay {
       }
       case 'threads.markSeen': {
         return await this.withMutation(threadId, async (stale) => {
-          // A write on the other runner and the backend: only when there's something unread.
-          if (this.find(threadId)?.unread) {
+          // A write on the other runner and the backend: only when there's something unread,
+          // and not on a reads-only key (unread belongs to the owning Mac).
+          if (this.find(threadId)?.unread && (!this.deps.owner || this.deps.owner())) {
             const tokens = this.beginOverrides(threadId, { unread: false });
             await this.command(w.runnerId, threadId, 'update', { markSeen: true }).then(
               () => {
@@ -2379,6 +2414,7 @@ export class Relay {
 
   /** Another runner's logins for the new-thread pickers, from the backend's accounts rows. */
   async logins(runnerId: string): Promise<{ accounts: unknown[]; pools: unknown[]; usagePools?: unknown[]; defaults: Record<string, unknown> }> {
+    if (this.deps.owner && !this.deps.owner()) throw new RpcError(ErrorCode.other, "Another Mac's logins and pools are the main Mac's to read, so this Mac can't show them.");
     // A box lists no logins of its own (its key can't, BOX_CALLS): it runs
     // on this Mac's login its cloud token is for, so that one is shown,
     // with its models, from this Mac's own rows. A box always registers its

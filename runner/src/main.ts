@@ -45,6 +45,7 @@ import { StuckJobs } from './stuck-jobs.ts';
 import { FrozenClis } from './frozen-cli.ts';
 import { KeepAwake } from './keep-awake.ts';
 import { experimentOn } from './experiments.ts';
+import { JobStarter, JOB_STARTER_EXPERIMENT, TICK_MS as JOB_TICK_MS } from './job-starter.ts';
 import { AgentArchive, ARCHIVE_EXPERIMENT, ARCHIVE_MCP_NAME, archiveMcpServer, archiveMethods } from './agent-archive.ts';
 import { AGENT_PLUGINS_EXPERIMENT, AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
@@ -1148,6 +1149,7 @@ async function main(): Promise<void> {
     // Virtual runners in Runs on (thread-index.ts services); never in a box.
     virtualRunners: () => !box && experimentOn(cfg.home, 'virtualRunners'),
     followProblem: () => (updaterReady ? updater.status().followProblem : undefined),
+    phoneStarts: () => experimentOn(cfg.home, JOB_STARTER_EXPERIMENT),
     updateFailed: () => reportedFailure(),
     // A thread past a move's switch is the other runner's: never written
     // from here again (runner/moves.ts).
@@ -1198,6 +1200,10 @@ async function main(): Promise<void> {
       // Mike's, from his phone: resuming lifts a schedule's ceiling, as from the
       // app (schedules.ts, "Ceilings").
       schedule: ({ scheduleId, action }) => (action === 'run' ? scheduler.runNow(scheduleId, 'full') : scheduler.update({ scheduleId, paused: action === 'pause', ceiling: 'full' })),
+      // The phone's Start it on a request a runner key filed (API 129). Only the
+      // main Mac's runner takes the command (the backend queues it for it), and
+      // CrossRunner checks the experiment, the owner key and the row itself.
+      startRequest: (p) => cross.startFromPhone(p.threadId, p.approvalId, p.docId),
       // The Mac's Move sheet asking, through the relay (threads.movePreview).
       moveDescribe: async (id) => {
         const info = await describeMovePreview(id);
@@ -1954,6 +1960,8 @@ async function main(): Promise<void> {
     source: () => sync.relaySource(),
     remote: () => sync.remoteNow(),
     movingOf: remoteMovingOf,
+    // A runner key with the read tier reads other Macs' threads and writes nothing there (relay.ts mustBeOwner).
+    owner: () => sync.ownerKey(),
     // Pictures for another runner's thread: only what media.import put in the inbox.
     readPicture: (file) => readShareImage(file, paths.inbox(cfg.home)),
     // Local threads are served directly; never keep a relay watch alive for them.
@@ -2066,10 +2074,11 @@ async function main(): Promise<void> {
       if (!src) throw new Error('sync is off');
       return (await src.post('query', 'relay:remoteThread', { key: src.key, threadId })) as { status: string; runnerId?: string; lastActivityAt?: string; title?: string } | null;
     },
-    rows: async (threadId) => {
+    // From the thread's beginning (a job's first turn), or its newest rows.
+    rows: async (threadId, from) => {
       const src = sync.relaySource();
       if (!src) throw new Error('sync is off');
-      return ((await src.post('query', 'relay:remoteMessages', { key: src.key, threadId, limit: FAR_ROWS })) as { messages: FarRow[] }).messages;
+      return ((await src.post('query', 'relay:remoteMessages', { key: src.key, threadId, limit: FAR_ROWS, ...(from === 'start' ? { afterSeq: -1 } : {}) })) as { messages: FarRow[] }).messages;
     },
     rowsAfter: async (threadId, afterSeq) => {
       const src = sync.relaySource();
@@ -2084,6 +2093,17 @@ async function main(): Promise<void> {
     // above it since, Mike reads the reply instead.
     deliver: (starter, text, ceiling, outside) => {
       runner.send(starter, text, [], { queue: true, ceiling, ...(outside ? { outside } : {}) });
+    },
+    // A job thread's reply to its asking thread on another Mac: the relay's
+    // send, as Mike's own messages there go (no `from` of the phone's, so the
+    // asking runner holds it to that thread's access as another thread's).
+    // Only with multiMacJobs on (src/job-starter.ts).
+    jobReports: () => experimentOn(cfg.home, JOB_STARTER_EXPERIMENT),
+    // To the runner id and thread id the watch holds, not through the sidebar
+    // index (unwatched after a restart with no app connected). The backend
+    // refuses a runner that no longer has the thread.
+    deliverThere: async (runnerId, threadId, text) => {
+      await relay.sendTo(runnerId, threadId, text);
     },
     // Not while sync is off, nor on a draining or stopping runner: its
     // replacement does it.
@@ -2143,10 +2163,39 @@ async function main(): Promise<void> {
         return undefined;
       }
     },
+    // The same experiment as the job starter's: a start from the phone is part of it.
+    phoneStarts: () => experimentOn(cfg.home, JOB_STARTER_EXPERIMENT),
   });
   crossHooks = {
     start: (threadId, req) => cross.start(threadId, req),
   };
+  // The job starter (src/job-starter.ts): the main Mac starts a runner key's
+  // request for a named job by itself. Only with the owner key and the
+  // multiMacJobs experiment on, read each tick; not on a draining or stopping runner.
+  const jobStarter = new JobStarter({
+    enabled: () => experimentOn(cfg.home, JOB_STARTER_EXPERIMENT) && !draining && !stopping && !runner.draining,
+    backend: () => sync.jobStarterBackend(),
+    runners: async () => (await scheduler.runners()).map((r) => ({ id: r.id, name: r.name, self: r.self, online: r.online })),
+    createHere: async (p) => {
+      const mode = permission(p.permissionMode);
+      const r = await router().create({ text: p.text, ...(mode ? { permissionMode: mode } : {}), ...(p.startedBy ? { startedBy: p.startedBy } : {}) });
+      return { id: r.thread.id };
+    },
+    createThere: async (runnerId, p) => {
+      const r = (await relay.create(runnerId, { ...p })) as { thread: { id: string } };
+      return { id: r.thread.id };
+    },
+    startedJob: (p) => farReports.add(p),
+    // The asking runner accepts the start on its live card (requests.confirmStart).
+    confirmStart: (row, claim) => relay.confirmRequestStart(row.runnerId, row.threadId, row.requestId, row.docId, claim),
+    releaseStart: (row, claim) => relay.releaseRequestStart(row.runnerId, row.threadId, row.requestId, row.docId, claim),
+    respondThere: async (threadId, approvalId, decision, message) => {
+      await relay.call(threadId, 'approvals.respond', { threadId, approvalId, decision, ...(message ? { message } : {}) });
+    },
+    log,
+    now: () => Date.now(),
+  });
+  setInterval(() => void jobStarter.tick(), JOB_TICK_MS).unref();
   // Moving a thread to another runner (src/moves.ts, runner/moves.ts).
   let runnerNames = new Map<string, string>();
   const refreshNames = () =>

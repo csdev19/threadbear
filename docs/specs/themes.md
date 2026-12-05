@@ -17,7 +17,7 @@ the gallery mockup are placeholders; those rows keep their current controls.
 
 | Decision | Why | ADR |
 | --- | --- | --- |
-| A theme is a background and an accent per half, not a full palette | The app's surfaces, borders and secondary text are translucent white or black over the window background, so a tinted background tints all of them; a full palette means moving about 36 files of fixed colours to theme roles | [themes-are-a-seed](../adr/0001-themes-are-a-seed-not-a-full-palette.md) |
+| A theme is a background and an accent per half, not a full palette | The app's surfaces, borders and secondary text are translucent white or black over the window background, so a tinted background tints all of them; a full palette means moving about 36 files of fixed colours to theme roles | [themes-are-a-seed](../adr/0003-themes-are-a-seed-not-a-full-palette.md) |
 | Themes replace the Accent dots and the Pure black switch | Two controls picking the same colour confuse: pick Default and the dots still paint it pink (Cristian picked this, review of 26 Nov 2026) | same ADR |
 | Every theme has both halves | No rule needed for a missing half; the Look pictures pick which half shows | none |
 | Create theme is an in-app editor; Copy and Import move a theme as JSON | A file nobody can find is no editor; JSON on the clipboard carries a theme to another Mac without sync | none |

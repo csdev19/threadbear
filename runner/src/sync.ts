@@ -60,6 +60,7 @@ import { isPlaceNote } from './place-notes.ts';
 import { siteOf } from './convex-admin.ts';
 import { withNetworkCause } from './network-cause.ts';
 import { credentialUrlProblem } from './secure-url.ts';
+import type { JobRequestRow, JobRow, JobStarterDeps } from './job-starter.ts';
 import type { FailedRunner, RemoteFailure, UpdateFailure } from './fix-update.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
 // How soon what the backend left out of a closed thread id goes again.
@@ -178,7 +179,7 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 126;
+export const BACKEND_API_VERSION = 130;
 // From this one project tasks live in Convex (project-tasks-store.ts).
 export const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
@@ -211,6 +212,11 @@ export const MOBILE_PICKER_API_VERSION = 107;
 export const LIVE_REQUEST_API_VERSION = 108;
 // A logins call older than this is refused (the clocks' drift included).
 const SHARE_STALE_MS = 5 * 60_000;
+// csdev19's fork (multi-Mac dispatch), numbered after Mike's 126.
+// From this one relay:decideRequest takes `jobStart` and relay:pendingJobRequests is there (the job starter).
+export const JOB_START_API_VERSION = 128;
+// From this one a runner key can carry `reads` (the read tier, docs/protocol/keys.md), and its heartbeat answers it.
+export const READ_TIER_API_VERSION = 130;
 // From this one sync:removeThreads takes the runner's id and leaves a row
 // that's another runner's alone (a thread moved away), whatever the key.
 export const REMOVE_OWN_ROWS_API_VERSION = 92;
@@ -530,6 +536,10 @@ export const RUNNER_STATS_API_VERSION = 45;
 // From this one a heartbeat can carry `followProblem` (follow-origin.ts); an
 // older backend's validator would turn the heartbeat down.
 export const FOLLOW_PROBLEM_API_VERSION = 67;
+// From this one a heartbeat can carry `phoneStarts`, the main Mac saying it
+// takes the phone's Start it (multiMacJobs on); an older backend's validator
+// would turn the heartbeat down.
+export const PHONE_STARTS_API_VERSION = 129;
 // From this one a heartbeat can carry `updateFailed`, a following machine's
 // failed update for the main Mac to fix (fix-update.ts), and the main key
 // reads it with the other runners' rows. An older backend's validator would
@@ -857,6 +867,9 @@ export type CommandHost = {
   share(threadId: string, p: { access: 'off' | 'link'; newLink?: boolean }): unknown;
   // The website's Pause, Resume and Run now (API 45). Absent in small tests.
   schedule?: (p: { scheduleId: string; action: 'pause' | 'resume' | 'run' }) => unknown;
+  // The phone's Start it on a runner key's free-text request (API 129): the
+  // main Mac's CrossRunner.startFromPhone. Absent on a runner that isn't it.
+  startRequest?: (p: { threadId: string; approvalId: string; docId: string }) => Promise<{ thread?: unknown }>;
   // A reply button's press from the phone or website (API 59), buttons.press.
   pressButton?: (threadId: string, buttonId: string) => unknown;
   // The phone's slash command palette (API 62): threads.commands.
@@ -936,6 +949,9 @@ export type SyncDeps = {
   // This following machine's failed update, for the main Mac to fix
   // (fix-update.ts reported()).
   updateFailed?: () => UpdateFailure | undefined;
+  // This machine starts a request from the phone (the multiMacJobs experiment
+  // is on), for the heartbeat: the backend offers the phone Start it only then.
+  phoneStarts?: () => boolean;
   // For the sidebar table (thread-index.ts): telling the app about other
   // runners' threads, and the data dir their tokens are copied into.
   publish?: (n: Notification) => void;
@@ -1898,9 +1914,13 @@ export function toAccountDoc(a: Account, apiVersion = 0) {
 
 type ListName = 'projects' | 'schedules' | 'accounts';
 
+export type JobStarterBackendType = NonNullable<ReturnType<JobStarterDeps['backend']>>;
+
 // A request for a thread on another runner (convex/relay.ts fileRequest).
 export type RunnerRequestInput = { text: string; title?: string; cwd?: string; model?: string; effort?: string; permissionMode?: string; why?: string };
 export type RunnerRequestRow = RunnerRequestInput & {
+  job?: string;
+  params?: Record<string, string>;
   docId: string;
   requestId: string;
   runnerId: string;
@@ -2112,6 +2132,8 @@ export class ConvexSync {
   private superseded = false;
   private picturesPausedUntil?: number;
   private ownerKeyRotating = false;
+  // The heartbeat said this runner key has the read tier (mayReadOthers).
+  private keyReads = false;
   private pushOff = false;
   private pushFailing: PushFailing | undefined;
   private schedulesRefused = false;
@@ -2237,7 +2259,8 @@ export class ConvexSync {
         takesPool: () => (this.backendApiVersion ?? 0) >= INDEX_POOL_API_VERSION,
         takesCoordinator: () => (this.backendApiVersion ?? 0) >= COORDINATORS_API_VERSION,
         takesSince: () => (this.backendApiVersion ?? 0) >= INDEX_SINCE_API_VERSION,
-        takesOrder: () => (this.backendApiVersion ?? 0) >= RUNNER_ORDER_API_VERSION,
+        takesOrder: () => this.ownerKey() && (this.backendApiVersion ?? 0) >= RUNNER_ORDER_API_VERSION,
+        mayRead: () => this.mayReadOthers(),
         takesServices: () => this.virtualRunnersReady(),
         seed: () => {
           const file = deps.cachePath;
@@ -3077,6 +3100,24 @@ export class ConvexSync {
     return Boolean(this.deps.key) && !this.deps.key!.startsWith('tbr_') && !this.deps.key!.startsWith('tbb_');
   }
 
+  /**
+   * Whether this runner may read other runners' threads: the owner key, or a
+   * runner key (never a box's) that a backend of READ_TIER_API_VERSION or later
+   * said has the read tier. It gates the reads only (the sidebar's watch, the
+   * relay's reads); every write to another runner stays the owner key's.
+   */
+  mayReadOthers(): boolean {
+    if (this.ownerKey()) return true;
+    return this.secondRunner() && this.keyReads && (this.backendApiVersion ?? 0) >= READ_TIER_API_VERSION;
+  }
+
+  /** A heartbeat's word on the read tier: a change brings the watch of the other runners up or down. */
+  private noteReads(reads: boolean): void {
+    if (reads === this.keyReads) return;
+    this.keyReads = reads;
+    if (this.secondRunner()) this.index?.refresh();
+  }
+
   /** The settings changed (an experiment switched): the sidebar's watch takes in what it now may (thread-index.ts refresh). */
   refreshIndex(): void {
     this.index?.refresh();
@@ -3128,7 +3169,7 @@ export class ConvexSync {
     return ((await this.backend('query', 'relay:runnerRequest', { key: this.deps.key, requestId })) as RunnerRequestRow | null) ?? null;
   }
 
-  async decideRequest(p: { requestId: string; docId: string; state: 'claimed' | 'allowed' | 'pending' | 'denied'; result?: { runnerId: string; runnerName: string; threadId: string }; claim?: string; confirmation?: string }): Promise<void> {
+  async decideRequest(p: { requestId: string; docId: string; state: 'claimed' | 'allowed' | 'pending' | 'denied'; result?: { runnerId: string; runnerName: string; threadId: string }; claim?: string; confirmation?: string; jobStart?: boolean }): Promise<void> {
     this.mustBeOn();
     // Not before a heartbeat this start has said which backend this is: a
     // claim without its id (a cached version, out of date) is the one a lost
@@ -3138,6 +3179,21 @@ export class ConvexSync {
     // An older backend refuses an arg it doesn't know.
     const { claim, ...rest } = p;
     await this.backend('mutation', 'relay:decideRequest', { key: this.deps.key, ...rest, ...(claim !== undefined && this.backendHeard && (this.backendApiVersion ?? 0) >= COMMAND_ATTEMPT_API_VERSION ? { claim } : {}) });
+  }
+
+  /**
+   * The job starter's calls (src/job-starter.ts), with the owner key and a
+   * backend that has them (API 128); undefined on a runner key, with sync
+   * off or before the backend was deployed.
+   */
+  jobStarterBackend(): JobStarterBackendType | undefined {
+    if (this.off || !this.running || !this.ownerKey() || !this.backendHeard || (this.backendApiVersion ?? 0) < JOB_START_API_VERSION) return undefined;
+    const key = this.deps.key;
+    return {
+      pendingJobRequests: async () => ((await this.post('query', 'relay:pendingJobRequests', { key })) as JobRequestRow[] | null) ?? [],
+      jobsList: async () => ((await this.post('query', 'relay:jobsList', { key })) as JobRow[] | null) ?? [],
+      decideRequest: (p) => this.decideRequest(p),
+    };
   }
 
   async closeRequest(requestId: string, afterConfirmation?: true): Promise<void> {
@@ -5383,6 +5439,7 @@ export class ConvexSync {
       ...(this.stats?.pressure && (this.backendApiVersion ?? 0) >= RUNNER_STATS_API_VERSION ? { pressure: this.stats.pressure } : {}),
       ...followProblem,
       ...updateFailed,
+      ...((this.backendApiVersion ?? 0) >= PHONE_STARTS_API_VERSION && this.deps.phoneStarts?.() ? { phoneStarts: true } : {}),
       // A box's machine (boxes.ts exchange's machineId): a box's backend is
       // always new enough, and only a box sends it.
       ...(this.deps.box?.machineId ? { machineId: this.deps.box.machineId } : {}),
@@ -5394,6 +5451,7 @@ export class ConvexSync {
         if (typeof boxState === 'string') this.deps.box?.heard?.(boxState, sentAt);
         if (!this.backendHeard && this.startupHeartbeatRetryMs > 1000) this.deps.log.info('convex startup heartbeat recovered');
         this.sawBackend(r);
+        this.noteReads((r as { reads?: unknown } | null)?.reads === true);
         // A start whose first flush went before a heartbeat said the
         // backend can list the shared rows checks them now.
         if (this.sharesCheckDue()) this.scheduleFlush();
@@ -5481,6 +5539,9 @@ export class ConvexSync {
   // ssh), restart onto it, as the key is read at start and nobody may be
   // at that Mac to restart it.
   private onKeyRejected(): void {
+    // A key the backend turns down reads nothing: the read tier word goes, and the
+    // index drops its watch and tells the app the other Macs are gone.
+    if (this.keyReads) this.noteReads(false);
     if (!this.keyRejected) {
       this.keyRejected = true;
       this.deps.log.error('convex turned down this runner\'s key', { runnerId: this.runnerId });
@@ -5537,11 +5598,12 @@ export class ConvexSync {
 
   /**
    * What relay.ts reads and queues with: this runner's link to the backend,
-   * with the owner key only (a runner key can't read other runners' threads).
+   * with the owner key, or a runner key with the read tier (which relay.ts
+   * only reads with: its writes fail before they get here, RelayDeps.owner, checked by mustBeOwner).
    * Undefined with sync off or before the backend is at RELAY_API_VERSION.
    */
   relaySource(): { post: Post; subscribe?: Subscribe; key: string; apiVersion: number; upload: Upload; download: Download } | undefined {
-    if (this.off || !this.deps.key || (this.backendApiVersion ?? 0) < RELAY_API_VERSION) return undefined;
+    if (this.off || !this.deps.key || !this.mayReadOthers() || (this.backendApiVersion ?? 0) < RELAY_API_VERSION) return undefined;
     const subscriber = this.subscriber;
     return {
       post: (kind, fn, args) => this.post(kind, fn, args),
@@ -6460,6 +6522,14 @@ export class ConvexSync {
           this.scheduleFlush();
         }
         return { result };
+      }
+      case 'startRequest': {
+        // For no thread of its own: the asking thread is on another runner
+        // (convex/phone.ts startRequestNow), so its id is an argument here.
+        if (!host.startRequest) throw new Error("This runner can't start another runner's request.");
+        if (typeof a.threadId !== 'string' || typeof a.approvalId !== 'string' || typeof a.docId !== 'string') throw new Error('bad request');
+        const { thread } = await host.startRequest({ threadId: a.threadId, approvalId: a.approvalId, docId: a.docId });
+        return { result: { thread } };
       }
       case 'respondReview': {
         const respond = host.respondReview;

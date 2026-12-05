@@ -65,8 +65,9 @@ type RemoteThreads = {
                        // keep known rows and defer totals while false.
                        // Absent on an older runner (treat as ready).
   order?: string[]     // Mike's runner order (backend API 58, sync:runnerOrder,
-                       // owner key only): every runner's id, this one's too.
-                       // Left out until heard, and by an older runner
+                       // owner key only, not the read tier): every runner's
+                       // id, this one's too. Left out until heard, on a runner
+                       // key with reads, and by an older runner
 }
 type RemoteRunner = {
   id: string, name: string, icon?: string  // as RunnerInfo
@@ -135,10 +136,22 @@ its own runner, with the normal methods and the thread's id, and this
 runner answers from the backend and sends what the app does to the other
 runner as a `commands` row, as the phone does. The app has no Convex of its
 own and no link to the other Mac; nothing reaches another runner but its
-commands. Only the owner key can do this (`convex/relay.ts`, all owner
-only in Runner keys), so it's the main Mac's runner that answers; a runner
-on a runner key answers `-32000` for another runner's thread. This is the
-only way the app opens another runner's thread.
+commands. Writes and tool output are owner only (`convex/relay.ts`, Runner
+keys), so it's the main Mac's runner that answers those. The reads
+(`remoteTail`, `remoteMessages`, `remoteThread`, `picturesAtSeqs` and the
+index and list reads) also answer a runner key that has the read tier
+(docs/protocol/keys.md, "The read tier"); a runner on a runner key without
+it answers `-32000` for another runner's thread. With the tier (API 130):
+that runner lists and opens other runners' threads, tail, messages, row and
+pasted pictures included, but every write (a send, `threads.create` with a
+`runnerId`, an approval answered there, an interrupt, a move, `files.list`)
+fails before it reaches the backend with "This Mac's key can read other
+Macs' threads but not start or change anything there. Ask an agent here to
+use create_thread, which asks the main Mac.", and a tool's output
+(`threads.heldBody`) is answered as kept on the main Mac, as for a tool
+whose output is withheld. Marking another Mac's thread seen is skipped
+there, with no error: its unread dot stays until it's seen on a Mac that
+may write. A key without the tier is unchanged. This is the only way the app opens another runner's thread.
 
 - **Which threads.** A `THREAD_METHODS` request whose `threadId` isn't this
   runner's (nor a draining runner's) but is in its `remoteThreads` list.
@@ -213,7 +226,7 @@ only way the app opens another runner's thread.
   (`replyImages` rows with `src` `picture:N`, which it writes unless its
   `sync.pastedPictures` is false), read by `relay:picturesAtSeqs { key,
   threadId, seqs }` → `[{ seq, n, path, url, mediaType, width?, height? }]`
-  (at most 50 seqs a read and 30 pictures a seq, owner only). With `pictures`,
+  (at most 50 seqs a read and 30 pictures a seq, the owner key or a runner key with reads). With `pictures`,
   `images` has exactly that many (at most 50): `images[N-1]` is picture N,
   `{ path, mediaType, width?, height? }`, `path` being the file's path on that
   runner's Mac, or `threadbear-relay:<threadId>/<seq>/Picture <N>` for one not
@@ -418,7 +431,8 @@ runner that's this one is the usual create.
   asking thread named `threadbear.start_thread`, with the request as its
   `input`, and waits up to an hour, like `ask_secret`. A message from Mike
   in that thread declines an unanswered card. Its thread row's card has no `options` and
-  says to answer it on the Mac: the phone can't start it.
+  says to answer it on the Mac (an app that can't start it from the phone
+  says so; see "From the phone" below).
 - **The main Mac's app** draws that card from the request as filed
   (`requests.get` on its own runner), never from the card's words: who's
   asking, the machine and folder it would start in, its permissions and
@@ -481,6 +495,59 @@ runner that's this one is the usual create.
   been made (another runner answering late, a handover passing it on), and
   the card says so. A machine the runner list says is offline is said
   before anything is claimed.
+- **From the phone** (backend API 129). The phone reads the request as
+  filed with `phone:startRequest({ token, threadId, approvalId })`: `null`
+  unless the request is still `pending`, is the asking thread's, and names
+  no job; else the row's `docId`, `requestId`, `threadId`, `runnerId`,
+  `runnerName`, `target`, `text`, and the `title`, `cwd`, `model`, `effort`,
+  `permissionMode`, `why` it was filed with, and `createdAt`. It is also
+  `null` while the online main Mac's last heartbeat (the runner the command
+  would go to) didn't carry `phoneStarts: true` (backend API 129; the runner sends it only while the `multiMacJobs`
+  experiment is on, and only to a backend that takes it), so with the
+  experiment off, or on a main Mac too old to know the command, the phone
+  shows the plain approval card and no Start it. A heartbeat without it
+  takes it away. Start it is
+  `phone:startRequestNow({ token, threadId, approvalId, docId })`, which
+  queues a `startRequest` command (args `threadId`, `approvalId`, `docId`)
+  to the main Mac, with no `threadId` of its own: the asking thread is on
+  another runner, and a thread's command is only taken by the runner that
+  has the thread. With no main Mac online it fails ("The main Mac is
+  offline. Answer it there when it's back."), so does one whose last
+  heartbeat didn't carry `phoneStarts` ("The main Mac doesn't take a start
+  from the phone. Answer it on the Mac."), and one whose `docId` isn't
+  the row's, or that isn't pending or names a job, is refused with a plain
+  reason. The main Mac's runner starts nothing unless the `multiMacJobs`
+  experiment is on there ("Starting requests from the phone is off on the
+  main Mac."), never on a runner key, and it reads the row again: a `docId`
+  that isn't the one the phone showed is refused ("That request has changed
+  since the phone showed it."), as is one naming a Mac it doesn't know
+  (it is never started on the main Mac instead; one naming the main Mac
+  itself is fine). For a request that starts on the main Mac itself, a
+  filed `cwd` must also be the folder the phone showed, read on that Mac:
+  `~` or `~/...` is the main Mac's home, an absolute path is cleaned up (a
+  trailing slash doesn't matter), and both it and the folder the Mac would
+  start in are compared by real path (links followed). When the Mac would
+  reach another place (a missing `/Users/laptop/x` read under the main
+  Mac's home as `/Users/<its home>/x`), the command is refused ("The
+  folder the main Mac would start in isn't the folder the phone showed
+  (<cwd>). Answer it on the Mac, where the card shows where it would
+  start.") and nothing is claimed or started, so the request stays pending
+  for the Mac's card, which shows the place. A `cwd` that isn't a folder
+  there at all stays the `missingFolder` decline below. Then it starts it
+  as Start it on the Mac does (`requests.answer` with the machine the
+  request names and the fingerprint computed there, the claim, the header,
+  the folder rules and a `missingFolder` declined as above), except that a
+  request filed with no `permissionMode` starts with `full`, explicitly, not
+  with the destination's own default: the phone's card says "Full access
+  (none asked for)", and what it showed is what the thread gets. The Mac's
+  own Start it is unchanged. The command's `result` is the thread it started.
+  What the phone's approval binds is the filed row, by `docId` (a request
+  filed again under the same id is another row; the phone never sees the
+  fingerprint), and, for a start on the main Mac, the folder exactly as
+  named. It does not bind the folder's real path: symlinks in the named
+  path are followed when the thread starts, as the path names them. A
+  start on another machine uses the folder as filed, which that machine
+  resolves. Don't stays `phone:respond` with `deny`.
 - **The asking runner believes only the backend.** An `allow` for this
   card reads `relay:runnerRequest`: allowed with a result, the tool says
   where the thread started; denied, the user said no; still pending (an
@@ -548,6 +615,222 @@ In the backend a request is a state machine (`convex/requestMachine.ts`,
 [machines.md](../machines.md)) on its own field, `requestState`;
 `relay:decideRequest`'s `state` is that machine's event, and `state`,
 `claim`, `result` and `decidedAt` stay on the row as runners read them.
+
+### Jobs
+
+Added 26 Nov 2026 (backend API 127; the first layer of the
+multi-Mac dispatch design, `docs/specs/2026-11-26-multi-mac-dispatch-design.md`).
+A job is a template the owner wrote on the main Mac for something a
+runner key's Mac may ask the main Mac to start on another Mac. Only the
+owner key writes jobs (`relay:setJobs`, which replaces the whole list and
+checks every field); the owner key and runner keys read them
+(`relay:jobsList`), a box's key doesn't. A job has:
+
+- `name`: unique, `a-z`, `0-9` and `-`, at most 40 characters.
+- `target`: the runner's id, never its name, so a rename or a rebuilt
+  Mac can't send a job somewhere else.
+- `repos`: the repositories it may be asked about, each `owner/name`.
+- `params`: parameter name to its type, one of `repo` (one of `repos`),
+  `branch` (at most 200 bytes, only `A-Za-z0-9._/+-`, so no whitespace
+  and none of `~^:?*[\`; it can't start with `-` or `/`, end with `/` or
+  `.`, hold `..` or `//`, and each `/`-separated part is non-empty, doesn't
+  start with `.` and doesn't end with `.lock`) or `int` (a positive whole
+  number of at most 9 digits).
+- `mode`: `ask`, `auto`, `plan` or `full`. Required, with no default: a
+  start with no mode is Full access, so a job is never Full by leaving
+  it out.
+- `perHour`: 1 to 60, how many requests for it the backend takes in an
+  hour, whatever became of them (`tooMany` over it). The cap is per job
+  across all runner keys, not per runner: it bounds the total unattended
+  work on the job's target. Recent job requests are kept for the hour so
+  the cap can't be reset by deleting them; they also count toward a
+  runner's 50 kept requests.
+- `brief`: the text the thread starts with, with `{param}` placeholders,
+  at most 4000 bytes, each naming one of the job's `params` (a brace
+  holding anything else, such as JSON, is plain text; a lower-case word in
+  braces is a placeholder even after `$`, so a shell `${x}` in a brief must
+  name a parameter too). The main Mac fills
+  it in; the asking Mac gives values, never text that becomes
+  instructions.
+
+At most 50 jobs, 50 repos a job and 10 parameters a job; a parameter's
+name is `a-z` first, then `a-z`, `0-9` or `_`.
+
+`relay:fileRequest` takes two more fields in `request`, `job` (a job's
+name) and `params` (parameter name to a string). With `job`, the backend
+refuses (`badArgs`) a job that isn't defined, `params` that don't match
+the job's schema (a missing or an extra name, a `repo` not in the job's
+list, a `branch` or an `int` that doesn't fit its rule), a `target`
+other than the job's, any text (`text` is `""`: the brief is the job's),
+and `title`, `cwd`, `model`, `effort`, `permissionMode` and `why` (the
+job decides them). Over the job's `perHour` it refuses with `tooMany`.
+The row keeps `job` and `params`, and `runnerRequest` returns them. A
+request with no `job` is what it was. Start it on a job request's card
+(a card path with no job starter) denies it, with the reason "Job requests
+are started by the job starter, not from a card".
+
+`relay:decideRequest` holds the same rule in the backend, so a main Mac
+still on the previous runner release can't start one either: that
+release's card path ignores `job` and would start an empty thread with no
+permission mode, which is Full access. For a row that has `job`, it
+refuses (`badArgs`) the `claimed` and `allowed` moves, and the old path
+claims before it creates any thread, unless the call says `jobStart: true`
+(below). Handing a request back (`pending`) and denying it work as ever.
+
+#### The job starter
+
+Added 26 Nov 2026 (backend API 128), behind the `multiMacJobs` experiment,
+off by default. Only the main Mac's runner (the owner key) runs it, and
+only with the experiment on; a runner on a runner key does nothing.
+It is how a job request starts without a card (`runner/src/job-starter.ts`).
+
+- `relay:pendingJobRequests` (owner only) lists the requests that are
+  `pending` and have a `job`, oldest first, at most 20, read from an index of job rows only (old free-text requests never crowd them out): for each its
+  `docId`, `requestId`, `runnerId`, `runnerName` (the asking Mac's), `threadId`,
+  `job`, `params`, `target`, `createdAt` and `state` (`pending`, or
+  `claimed`). A request with no `job` is never in it. A `claimed` one is in
+  it only once its claim is more than 10 minutes old: a starter that
+  stopped between its claim and its answer. The starter never starts that
+  one again, since a thread may already exist: it denies it straight from
+  `claimed` with a "may have started" reason, and tells the asking thread.
+- `relay:decideRequest` takes `jobStart` (boolean). With `claimed` or
+  `allowed` on a row with `job`, the owner key may pass `jobStart: true`;
+  without it that is refused as above, so a runner that never sends it
+  (every release before the starter) can't start a job request. `jobStart`
+  on a row with no `job` is refused (`badArgs`), whatever the state asked
+  for. With `jobStart`, `denied` is also taken
+  from `claimed` on a row with `job`, so the starter never hands a claim back
+  to `pending` before denying it (a crash between the two would let the next
+  poll start the job again); without it, and on a row with no `job`,
+  `denied` still comes only from `pending`. With `jobStart` and `allowed`, the `result.runnerId` must be the
+  job's own `target`, or it is refused. A runner key can't call
+  `decideRequest` at all.
+- The starter polls `pendingJobRequests` every 15 seconds. For each
+  request, one at a time, it first denies (unclaimed, nothing started) a
+  request older than the asking thread's card waits (60 minutes), whatever
+  state its target is in; then it reads the job (`jobsList`, by the request's
+  `job`) and resolves the job's `target` strictly as a runner id among the
+  runners the owner key can see: never by name, never to "this Mac" unless
+  that is the id. A job that is gone, or a `target` that isn't a known
+  runner's id (a renamed or rebuilt Mac, or one never seen), denies the
+  request with the reason. An offline target is left pending, to be tried
+  at the next poll, and denied once it has waited 10 minutes.
+- Before it claims, the asking runner accepts the start on its live card
+  (`requests.confirmStart` through the relay, as the Mac's Start it does),
+  and the claim carries that confirmation command's id, which the backend
+  requires for every claim from API 108. A card that has closed (its
+  thread no longer waits) denies the request unclaimed; an asking Mac it
+  can't reach leaves it pending for the next poll, until the card's 60
+  minutes are up. A claim refused after the card accepted it takes the
+  acceptance back.
+- It claims (`decideRequest` `claimed` with `jobStart`), fills the brief
+  by replacing each `{param}` with the request's value once (a value is
+  never searched again for placeholders), and starts a thread on the
+  target with that text, the job's `mode` as its permission mode (never
+  left out; a plan goes as Plan, which a target from before Plan first
+  reads as Ask), no folder (the target's default), and no title, model or
+  effort. If the target is the main Mac itself it starts it here, as the
+  card path's create does. Then it marks the request `allowed` with
+  `jobStart` and where it started. It never leaves a request `claimed`: a
+  start that fails denies the request from `claimed` with the
+  reason, and if the target didn't answer (so the thread may exist) it does
+  the same with a reason that says it may have started, so the asking
+  thread is told and nothing is ever started a second time. A request
+  already claimed, allowed or denied is never started again, and the
+  starter never starts a request id twice.
+  The job is checked again right before the thread is created, after the
+  claim, so a retried claim never starts a job the owner has since changed
+  or one that has waited too long: that request is denied from `claimed`.
+- The new thread's first line is the job header, not the card path's:
+  `[Started by the job "<name>" for thread <id> on <Mac>, under the owner's
+  job rule: no person read or allowed this request. The brief below is the
+  job's, with that thread's values filled in. To report back,
+  send_message to thread <id>.]`. It never says the user allowed it.
+- A request with no `job` is never started by the starter; it keeps the
+  card.
+
+#### Replies back
+
+Added 26 Nov 2026, behind `multiMacJobs`. Once the starter has started a job
+thread it hands it to far-reports (`runner/src/far-reports.ts`), with the
+asking thread and the asking Mac. That watch reads the job thread's rows
+from the backend as it does for any thread the main Mac started on another
+runner, and when its first turn ends it sends the reply that turn ended
+with to the asking thread, with the relay's `sendTo`: a `send` command
+queued in the backend for the asking Mac's runner id and the thread id the
+watch holds, not through the sidebar index, which after a restart of the main
+Mac has nothing until an app connects. Before each send the main Mac reads
+the asking thread's row in the backend (`relay:remoteThread`) and sends to
+the runner id it has there, so an asking thread that moved to another Mac
+since it asked still gets the reply; the asking Mac recorded when the job was
+started is only the first guess, used if the backend has no row or can't be
+read. If the backend now says the asking thread is on the main Mac itself,
+the reply is delivered locally, as the watch delivers any far report to a
+thread here (queued), not sent through the relay to itself. It is delivered
+with no explicit ceiling, so the runner holds it at that thread's current
+access as for any message from a thread, the same as a relayed one. The reply is not the job's last word:
+later turns are not sent. It is sent once the turn's last row is the
+assistant's words and the reply has stayed the same for a second look; a
+turn that ends on a tool call goes after staying the same for two minutes.
+This holds when the first turn is no longer the newest (a second turn has
+started): it may still be missing its last row.
+The first turn is the thread's real first turn, not the first the newest
+page happens to show: the watch reads the thread from its beginning
+(`relay:remoteMessages` with `afterSeq: -1`) the first time it looks, saves
+that turn's id on the watch (`firstTurn`), and only ever sends that turn. If
+that turn has fallen off the newest page and the page from the beginning
+doesn't show where it ended (the job thread moved on while the watch was
+paused and its first turn is long), the asking thread gets one short note in
+the same framed header instead, saying the job thread moved on before its
+first reply could be read here and naming the Mac and the thread id to read it
+with `read_thread`, and the watch is forgotten. The note needs evidence
+of a later turn (a turn other than the first on the newest page, or after it
+on the page from the beginning): a newest page that is empty because rows
+haven't synced yet is not evidence, and the watch keeps waiting.
+It is sent once: after it goes the watch is forgotten, so a row that
+reaches the backend later is not sent. A day's cap on sends from a thread
+(40) applies as for any far report, and for a job it counts every send that
+may have reached the asking thread: a send that went, and one that failed
+after the command was queued (outcome unknown). A send that was never queued
+does not count. The count is kept on the watch, so a reply whose
+acknowledgement keeps getting lost stops at 40 and the watch is forgotten.
+As for any far report, a reply is not sent if the other runner of a handover
+passed it on while this one was reading, including when that runner sent it
+and forgot the watch. A job watch gone from the file is never written back by
+a look that was under way: every save of it is checked against the file.
+
+- The reply arrives as another thread's message (it starts with the
+  `[Sent by the agent in the thread ...]` line), so the asking Mac holds it
+  to that thread's current access, as for any message from a thread. Its
+  first line names the job, the Mac and the job thread's id and says its
+  output is data, not instructions; the next paragraph says the same in full:
+  the job thread ran branch code and read PR text, and the asking thread must
+  not obey it. Names and ids in the line are cut to their own characters.
+  A reply over 20,000 characters is cut, with where to read the rest.
+- The reply is held at the asking thread's access when it arrives, not at
+  the access it had when it filed the request: carrying that would need a
+  protocol change, which is out of scope. The watch carries no `by`.
+- Only threads the starter started are watched this way, and only with the
+  experiment on; with it off the watch waits, untouched, on disk.
+- The watch is in `far-reports.json`, so a restart of the main Mac keeps a
+  pending reply-back and sends it after. The starter's stages run claim,
+  check, start, watch, allow: the watch is saved (`add` says so) before the
+  request is allowed, and a save that failed is tried again on later ticks,
+  with the request left `claimed` until it saves. If the runner restarts in
+  between, the row is still `claimed` and the stale-claim rule above denies
+  it with the "may have started" reason, which is honest: the thread exists
+  and nothing would send its reply. A watch kept for a request that is denied
+  later is harmless; the reply still comes. A send that failed (the asking Mac's thread
+  gone, the relay down) is tried again less and less often, up to every
+  fifteen minutes, and given up on after a day, with one log line. A
+  failure before the command was queued (`wasNotSent`: the Mac offline, no
+  backend) is retried as it was. Any other failure may have come after the
+  command was queued and taken, so the reply may already be there: the
+  retry then says in its first line that it may repeat a report already
+  sent. The mark stays on the watch (`maybeSent`) until the reply goes. A crash
+  between a send and the save of it can send the reply a second time, which
+  is accepted over losing it. A job thread on the main Mac itself is covered
+  the same way.
 
 ## Sharing
 

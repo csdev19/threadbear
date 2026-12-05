@@ -574,7 +574,32 @@
 //    is open, so new rows show up without a Refresh.
 // 126: phone:createTask adds a task or question to a project from the website
 //    or the phone.
+// 127-130 are csdev19's fork (multi-Mac dispatch), moved after Mike's 126.
+// 127: jobs (docs/protocol/runners.md, "Jobs"): the owner writes named job
+//    templates (relay:setJobs) that runner keys read (relay:jobsList), and
+//    relay:fileRequest takes `job` and `params` in its request, refusing one
+//    that doesn't fit the job and one over the job's perHour. Nothing starts
+//    a job request without a card yet.
+// 128: the job starter on the main Mac (docs/protocol/runners.md, "The job
+//    starter"): relay:pendingJobRequests (owner only) lists the pending job
+//    requests, and relay:decideRequest takes `jobStart`, the only way to
+//    claim or allow a request that names a job. A runner sends `jobStart`
+//    only to a backend of 128 or later.
+// 129: Start it from the phone on a runner key's free-text request
+//    (docs/protocol/runners.md, "Asking another runner", "From the phone"):
+//    phone:startRequest reads the request as filed and phone:startRequestNow
+//    queues a `startRequest` command for the main Mac, which starts it only
+//    with the multiMacJobs experiment on. A runner that doesn't know the
+//    command fails it as unknown; the phone is told so by the command's state.
+// 130: the read tier (docs/protocol/keys.md, "The read tier"): a runner key can
+//    carry `reads`, set by the owner (sync:addRunnerKey takes it,
+//    sync:setRunnerReads changes it), which lets it call the owner's reads of
+//    other runners' threads (otherRunnersList, otherRunnersThreads,
+//    threadIndexSince, remoteTail, remoteMessages, remoteThread,
+//    picturesAtSeqs). A runner key's heartbeat answers `reads: true` when it
+//    has it. Revoking or replacing the key clears it. A runner reads other
+//    runners' threads on a runner key only from a backend of 130 or later.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 126;
+export const API_VERSION = 130;

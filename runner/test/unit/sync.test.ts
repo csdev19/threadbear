@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
-import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
+import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, PHONE_STARTS_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
 import type { ModelChoice, Project, ThreadSummary } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
 import { Scheduler, type ScheduleBackend } from '../../src/schedules.ts';
@@ -855,6 +855,10 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
       },
       schedule: (p) => {
         applied.push(`schedule ${p.scheduleId} ${p.action}`);
+      },
+      startRequest: async (p) => {
+        applied.push(`startRequest ${p.threadId} ${p.approvalId} ${p.docId}`);
+        return { thread: { id: 'new1', runnerId: 'mini', runnerName: 'mac-mini' } };
       },
       send: (id, text, images, o) => {
         applied.push(`send ${id} ${text} ${o.origin}`);
@@ -2621,6 +2625,28 @@ test('the heartbeat carries the runner icon once the backend takes it', async ()
   await f.sync.stop();
 });
 
+test('the heartbeat says the phone can start requests here only while it can, and only to a backend that takes it', async () => {
+  let api = PHONE_STARTS_API_VERSION - 1;
+  let on = true;
+  const f = setup({ answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: api } : null), extra: { phoneStarts: () => on } });
+  f.sync.start();
+  await tick();
+  const beats = () => f.calls.filter((c) => c.fn === 'sync:heartbeat').map((c) => (c.args.runner as { phoneStarts?: boolean }).phoneStarts);
+  assert.deepEqual(beats(), [undefined], 'not to an older backend, whose validator would refuse it');
+  api = PHONE_STARTS_API_VERSION;
+  f.h.clock.advance(HEARTBEAT_MS);
+  await tick();
+  f.h.clock.advance(HEARTBEAT_MS);
+  await tick();
+  assert.equal(beats().at(-1), true);
+  // Experiment off: the field is left out, which takes it away on the backend.
+  on = false;
+  f.h.clock.advance(HEARTBEAT_MS);
+  await tick();
+  assert.equal(beats().at(-1), undefined);
+  await f.sync.stop();
+});
+
 test('end-of-turn cards: the open asks (web links only) and next steps go on the row, the bullets are marked', () => {
   const now = Date.parse('2026-10-30T10:00:00.000Z');
   const base = {
@@ -4374,6 +4400,25 @@ test('the phone asks for a thread\'s slash commands: the list goes back as the c
   await sync.stop();
 });
 
+test("the phone's Start it: the command names the asking thread in its args, and the thread it started goes back as the result", async () => {
+  const { sync, calls, push, applied } = setupFull({ apiVersion: BACKEND_API_VERSION });
+  sync.start();
+  await sync.flushNow();
+  push([{ commandId: 'sr1', kind: 'startRequest', args: { threadId: 'far-thread', approvalId: 'req-0000001', docId: 'doc1' }, createdAt: 1 }]);
+  await tick(20);
+  assert.deepEqual(applied.filter((a) => a.startsWith('startRequest')), ['startRequest far-thread req-0000001 doc1']);
+  const done = calls.find((c) => c.fn === 'sync:finishCommand' && c.args.commandId === 'sr1')!;
+  assert.equal(done.args.ok, true);
+  assert.deepEqual(JSON.parse(done.args.result as string), { thread: { id: 'new1', runnerId: 'mini', runnerName: 'mac-mini' } });
+  // Args that aren't strings are refused, never read as ids.
+  push([{ commandId: 'sr2', kind: 'startRequest', args: { threadId: 'far-thread', approvalId: 7, docId: 'doc1' }, createdAt: 2 }]);
+  await tick(20);
+  const bad = calls.find((c) => c.fn === 'sync:finishCommand' && c.args.commandId === 'sr2')!;
+  assert.equal(bad.args.ok, false);
+  assert.equal(applied.filter((a) => a.startsWith('startRequest')).length, 1);
+  await sync.stop();
+});
+
 // Codex's review of the share-order fix (8 Nov): a Stop sharing from the
 // phone whose row the backend left out still let the thread's messages go,
 // and a phone's page of earlier messages went around the wait altogether.
@@ -5172,5 +5217,130 @@ test('histories backfills via ids() and skips list() and summary lookups for fil
   assert.equal(listCalls, 0);
   assert.deepEqual(peekIds, []);
   assert.deepEqual(getIds, []);
+  await sync.stop();
+});
+
+// The read tier (ADR 0002): whether this runner may read other runners' threads.
+test('mayReadOthers: the owner key always; a runner key only once a backend of 130 or later says it has reads', async () => {
+  const make = (key: string, heartbeat: unknown) => {
+    const watched: string[] = [];
+    const { sync } = setup({
+      key,
+      answer: (fn) => (fn === 'sync:heartbeat' ? heartbeat : null),
+      extra: {
+        home: tmpDir('may-read-others'),
+        subscriber: { subscribe: (fn, _a, _u, _e) => (watched.push(fn), () => {}), close: () => {} },
+      },
+    });
+    return { sync, watched };
+  };
+  const RUNNER_KEY = `tbr_${'cd34'.repeat(16)}`;
+  const owner = make('k', { apiVersion: 130 });
+  assert.equal(owner.sync.mayReadOthers(), true, 'before any heartbeat');
+  const plain = make(RUNNER_KEY, { apiVersion: 130 });
+  const reader = make(RUNNER_KEY, { apiVersion: 130, reads: true });
+  const old = make(RUNNER_KEY, { apiVersion: 129, reads: true });
+  const box = make(`tbb_${'ef56'.repeat(16)}`, { apiVersion: 130, reads: true });
+  for (const m of [plain, reader, old, box]) {
+    assert.equal(m.sync.mayReadOthers(), false, 'before the heartbeat says');
+    m.sync.start();
+  }
+  await tick();
+  assert.equal(plain.sync.mayReadOthers(), false);
+  assert.equal(reader.sync.mayReadOthers(), true);
+  assert.equal(old.sync.mayReadOthers(), false, 'a backend before 130 has no read tier');
+  assert.equal(box.sync.mayReadOthers(), false, 'a box key never reads');
+  // The sidebar's watch of the other runners runs for the reader alone.
+  assert.ok(reader.watched.some((f) => f === 'sync:otherRunnersList' || f === 'sync:otherRunnersThreads'), reader.watched.join());
+  for (const m of [plain, old, box]) assert.equal(m.watched.filter((f) => f.startsWith('sync:otherRunners')).length, 0);
+  // The order is Mike's, for the owner key alone: a key with reads doesn't ask for it.
+  assert.equal(reader.watched.includes('sync:runnerOrder'), false);
+  // And relay reads (relaySource) are only for one that may read.
+  assert.ok(reader.sync.relaySource());
+  assert.equal(plain.sync.relaySource(), undefined);
+  assert.equal(old.sync.relaySource(), undefined);
+  for (const m of [owner, plain, reader, old, box]) await m.sync.stop();
+});
+
+test('mayReadOthers follows the heartbeat: a grant starts the watch, and clearing it stops it and empties the list', async () => {
+  let reads = false;
+  const watched: string[] = [];
+  let unwatched = 0;
+  const { sync, h } = setup({
+    key: `tbr_${'cd34'.repeat(16)}`,
+    answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: 130, ...(reads ? { reads: true } : {}) } : null),
+    extra: {
+      home: tmpDir('may-read-follows'),
+      subscriber: { subscribe: (fn, _a, _u, _e) => (watched.push(fn), () => void unwatched++), close: () => {} },
+    },
+  });
+  sync.start();
+  await tick();
+  // Only the shared watches every runner key has (starred models, user prefs), never another Mac's threads.
+  assert.equal(watched.filter((f) => f.startsWith('sync:otherRunners')).length, 0);
+  reads = true;
+  h.clock.advance(HEARTBEAT_MS);
+  await tick();
+  assert.equal(sync.mayReadOthers(), true);
+  assert.ok(watched.some((f) => f.startsWith('sync:otherRunners')));
+  reads = false;
+  h.clock.advance(HEARTBEAT_MS);
+  await tick();
+  assert.equal(sync.mayReadOthers(), false);
+  assert.ok(unwatched >= 1, 'the watch was dropped');
+  assert.deepEqual(sync.remoteThreads().threads, []);
+  await sync.stop();
+});
+
+test('a heartbeat that says reads again after the backend refused the watch starts it again', async () => {
+  const watched: string[] = [];
+  const errors: ((e: Error) => void)[] = [];
+  const { sync, h } = setup({
+    key: `tbr_${'cd34'.repeat(16)}`,
+    answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: 130, reads: true } : null),
+    extra: {
+      home: tmpDir('may-read-regrant'),
+      subscriber: { subscribe: (fn, _a, _u, onError) => (fn.startsWith('sync:otherRunners') && (watched.push(fn), errors.push(onError)), () => {}), close: () => {} },
+    },
+  });
+  sync.start();
+  await tick();
+  assert.equal(watched.length, 1);
+  // Cleared, and given again before the next heartbeat: the watch got forbidden meanwhile, and the word the runner holds never changed.
+  errors[0]!(Object.assign(new Error('Server Error'), { data: { kind: 'forbidden', message: "This runner's key can't call otherRunnersThreads" } }));
+  h.clock.advance(HEARTBEAT_MS);
+  await tick();
+  assert.equal(watched.length, 2, 'the next heartbeat that says reads watches again');
+  await sync.stop();
+});
+
+test('a runner key the backend turns down stops reading other Macs: the watch goes and the list empties', async () => {
+  const rejected = () => Object.assign(new Error('Server Error'), { data: { kind: 'auth', message: 'bad runner key' } });
+  let bad = false;
+  let unwatched = 0;
+  let onUpdate: ((v: unknown) => void) | undefined;
+  const { sync, h } = setup({
+    key: `tbr_${'cd34'.repeat(16)}`,
+    fail: () => (bad ? rejected() : undefined),
+    answer: (fn) => (fn === 'sync:heartbeat' ? { apiVersion: 130, reads: true } : null),
+    extra: {
+      home: tmpDir('may-read-rejected'),
+      subscriber: { subscribe: (fn, _a, update, _e) => ((fn === 'sync:otherRunnersList' && (onUpdate = update)), () => void unwatched++), close: () => {} },
+    },
+  });
+  sync.start();
+  await tick();
+  assert.equal(sync.mayReadOthers(), true);
+  onUpdate!([{ runnerId: 'r-main', name: 'Main', lastSeenAt: Date.now() }]);
+  assert.equal(sync.remoteThreads().runners.length, 1);
+  assert.ok(sync.relaySource());
+  bad = true;
+  h.clock.advance(HEARTBEAT_MS);
+  await tick();
+  assert.equal(sync.status().keyRejected, true);
+  assert.equal(sync.mayReadOthers(), false, 'a turned-down key reads nothing');
+  assert.equal(sync.relaySource(), undefined);
+  assert.ok(unwatched >= 1, 'the watch was dropped');
+  assert.deepEqual(sync.remoteThreads().runners, []);
   await sync.stop();
 });

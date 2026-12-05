@@ -29,6 +29,7 @@ import { sayRedOnLanding, sendParams, watchRed, type FixThreads } from './red-wa
 import { WORKER_ENV, detachable, landInBackground, landWorker } from './land-detach.ts';
 import { activityCommand } from './activity.ts';
 import { runnerKeysCommand } from './runner-keys.ts';
+import { jobCommand } from './jobs-cli.ts';
 import { pickRunner } from './moves.ts';
 import { staleRelease, readRelease } from './release.ts';
 import { recordLandedMain } from './main-vouch.ts';
@@ -99,6 +100,7 @@ const OPTIONS = {
   id: { type: 'string' },
   finish: { type: 'boolean' },
   replace: { type: 'boolean' },
+  'read-others': { type: 'boolean' },
   // tb runner audit (--remove is tb models' already)
   drop: { type: 'string', multiple: true },
   snapshot: { type: 'string' },
@@ -189,10 +191,12 @@ const HELP = `tb: talk to the Threadbear runner
                                   "# tb land: hold while red" gone red on main, and tells it
                                   when it fails again or passes (a schedule's check runs it
                                   with --quiet, which prints only when it couldn't)
-  tb runner add <name> (--ssh <host> | --out <file>) [--id <runnerId>]
+  tb runner add <name> (--ssh <host> | --out <file>) [--id <runnerId>] [--replace] [--read-others]
                                   on the main Mac: a backend key for another runner that acts
                                   as that runner alone, written over ssh into its
-                                  secrets/convex-key (or a file); never printed
+                                  secrets/convex-key (or a file); never printed. --read-others lets it
+                                  read the other Macs' threads (never write)
+  tb runner reads <runnerId> on|off  set or clear that read tier on a live key
   tb runner list [--json]         tb runner revoke <runnerId> [--purge]  (--purge: and take out all it wrote)
   tb runner logins [<runnerId> <provider:email>... | none]
                                   on the main Mac: which logins a runner key's Mac gets this Mac's
@@ -209,6 +213,10 @@ const HELP = `tb: talk to the Threadbear runner
                                   what the old shared key could have left (tokens, keys,
                                   schedules, cards, messages, pictures), numbered; --drop
                                   takes out those rows, if the listing hasn't changed
+  tb job list | set <file.json> | remove <name>
+                                  on the main Mac: the named jobs another Mac's agents may ask it
+                                  to start (docs/protocol/runners.md, "Jobs"). set replaces the
+                                  whole list with the JSON array in the file; remove drops one
   tb retitle [<threadId>...] [--dry-run] [--json]
                                   a model title for every thread still named by its first line,
                                   or for the ones given (never one named by hand)
@@ -257,7 +265,8 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   rpc: [],
   land: ['dry-run', 'despite-red', 'allow-format', 'full', 'expect-commit', 'expect-base'],
   'red-watch': ['quiet'],
-  runner: ['ssh', 'out', 'id', 'json', 'finish', 'replace', 'drop', 'snapshot', 'keys-checked', 'lock-out', 'purge'],
+  job: [],
+  runner: ['ssh', 'out', 'id', 'json', 'finish', 'replace', 'drop', 'snapshot', 'keys-checked', 'lock-out', 'purge', 'read-others'],
 };
 
 // Read but never listed when a command refuses a flag: an agent that sees
@@ -362,9 +371,9 @@ async function main(argv: string[]): Promise<number> {
     return approveUpdateCommand(cfg, args[1]);
   }
   if (cmd === 'red-watch') return redWatchCommand(cfg, Boolean(values.quiet));
-  // tb runner uses this Mac's keys straight from disk, so the runner never
+  // tb runner and tb job use this Mac's keys straight from disk, so the runner never
   // sees them to refuse them (tb-connect.ts).
-  if (cmd === 'runner') {
+  if (cmd === 'runner' || cmd === 'job') {
     // The data dir as the disk has it now, once: the check and the command
     // both use this path, so a link swapped after the check can't send the
     // command to another folder's keys (Codex's fourth review).
@@ -375,9 +384,11 @@ async function main(argv: string[]): Promise<number> {
       return 1;
     }
   }
+  // tb job is the same: this Mac's owner key straight to the backend.
+  if (cmd === 'job') return jobCommand(cfg, args);
   // Straight to the backend with this Mac's key, so no runner needed either.
   if (cmd === 'runner') {
-    const flags = { ...(typeof values.ssh === 'string' ? { ssh: values.ssh } : {}), ...(typeof values.out === 'string' ? { out: values.out } : {}), ...(typeof values.id === 'string' ? { id: values.id } : {}), json: Boolean(values.json), finish: Boolean(values.finish), replace: Boolean(values.replace), ...(Array.isArray(values.drop) ? { remove: values.drop as string[] } : {}), ...(typeof values.snapshot === 'string' ? { snapshot: values.snapshot } : {}), keysChecked: Boolean(values['keys-checked']), ...(Array.isArray(values['lock-out']) ? { lockOut: values['lock-out'] as string[] } : {}), purge: Boolean(values.purge) };
+    const flags = { ...(typeof values.ssh === 'string' ? { ssh: values.ssh } : {}), ...(typeof values.out === 'string' ? { out: values.out } : {}), ...(typeof values.id === 'string' ? { id: values.id } : {}), json: Boolean(values.json), finish: Boolean(values.finish), replace: Boolean(values.replace), readOthers: Boolean(values['read-others']), ...(Array.isArray(values.drop) ? { remove: values.drop as string[] } : {}), ...(typeof values.snapshot === 'string' ? { snapshot: values.snapshot } : {}), keysChecked: Boolean(values['keys-checked']), ...(Array.isArray(values['lock-out']) ? { lockOut: values['lock-out'] as string[] } : {}), purge: Boolean(values.purge) };
     // The audit asks this Mac's runner how far each of its threads goes.
     const heads = async () => {
       const client = await connectTb(cfg, undefined, { hello: true });

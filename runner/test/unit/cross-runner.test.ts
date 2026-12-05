@@ -40,7 +40,7 @@ function realDirIn(dirs: Set<string>) {
 }
 const realDir = realDirIn(DIRS);
 
-function fake(opts: { owner: boolean; savedMode?: CrossRunnerDeps['savedMode']; loseClaimAnswer?: number; loseHandBackAnswer?: boolean; releaseStart?: CrossRunnerDeps['releaseStart']; self?: { id: string; name: string }; failCreate?: Error; failThere?: unknown; failRespond?: Error; runners?: RunnerRef[]; beforeOpen?: () => void; confirmStart?: CrossRunnerDeps['confirmStart'] }) {
+function fake(opts: { owner: boolean; savedMode?: CrossRunnerDeps['savedMode']; loseClaimAnswer?: number; loseHandBackAnswer?: boolean; releaseStart?: CrossRunnerDeps['releaseStart']; self?: { id: string; name: string }; failCreate?: Error; failThere?: unknown; failRespond?: Error; runners?: RunnerRef[]; beforeOpen?: () => void; confirmStart?: CrossRunnerDeps['confirmStart']; phoneStarts?: boolean }) {
   const log: string[] = [];
   // This fake's own disk, so a test can make a folder appear.
   const dirs = new Set(DIRS);
@@ -113,6 +113,7 @@ function fake(opts: { owner: boolean; savedMode?: CrossRunnerDeps['savedMode']; 
     home: () => HOME,
     realDir: realDirIn(dirs),
     ...(opts.savedMode ? { savedMode: opts.savedMode } : {}),
+    phoneStarts: () => opts.phoneStarts ?? false,
   };
   return { cross: new CrossRunner(deps), log, rows, dirs, setOpen: (id: string | undefined) => (open = id), check: () => cardCheck!(), settle: (a: RequestAnswer) => settle!(a), input: () => cardInput };
 }
@@ -223,6 +224,18 @@ test('answering on the main Mac: starts exactly what was filed, with a header sa
   // Marked before the card is answered, so the asking runner's check finds it.
   assert.deepEqual(f.log.slice(1), ['decide req-1 allowed laptop/new-here', 'respond cloud-thread req-1 allow']);
   await assert.rejects(f.cross.answer('cloud-thread', 'req-1', true, undefined, got.fingerprint), /already allowed/);
+});
+
+test('answering on the main Mac: a job request is never started from a card, Start it denies it with a reason', MAC_FOLDERS, async () => {
+  const f = fake({ owner: true });
+  const row = { docId: 'doc1', requestId: 'req-job', runnerId: 'cloud1', runnerName: 'Cloud box', threadId: 'cloud-thread', target: 'main', text: '', job: 'capture-evidence', params: { repo: 'a/b' }, createdAt: 1, state: 'pending' } as const;
+  f.rows.set('req-job', { ...row });
+  f.setOpen('req-job');
+  await assert.rejects(f.cross.answer('cloud-thread', 'req-job', true, undefined, fingerprint(row)), /job starter/);
+  assert.ok(!f.log.some((l) => l.startsWith('here ') || l.startsWith('there ') || l.includes('claimed')), `nothing started or claimed: ${f.log.join(' | ')}`);
+  assert.match(f.log.join('\n'), /respond cloud-thread req-job deny .*job starter/);
+  assert.ok(f.log.includes('decide req-job denied'));
+  assert.equal(f.rows.get('req-job')!.state, 'denied');
 });
 
 test("answering on the main Mac: not once the card has closed, not through another thread's card, and no says no", async () => {
@@ -597,4 +610,147 @@ test('on the main Mac: a thread deleted since it asked starts nothing there', as
   const f = fake({ owner: true, savedMode: () => undefined });
   await assert.rejects(f.cross.start('gone', { runner: 'cloud box', text: 'hi', permissionMode: 'auto', askerMode: 'auto' }), /less access now/);
   assert.equal(f.log.length, 0);
+});
+
+// Start it on the phone (docs/protocol/runners.md, "From the phone"): the main
+// Mac's runner takes the phone's command and starts what the row says, as Start
+// it on the Mac does, but only with the experiment on and the row as shown.
+function phoneRow(over: Partial<RunnerRequestRow> = {}): RunnerRequestRow {
+  return { docId: 'doc1', requestId: 'req-p1', runnerId: 'cloud1', runnerName: 'Cloud box', threadId: 'c', target: 'mac-mini', text: 'x', createdAt: 1, state: 'pending', ...over };
+}
+
+test('from the phone: starts the request on the machine it names, as Start it on the Mac does', async () => {
+  const f = fake({ owner: true, phoneStarts: true });
+  f.rows.set('req-p1', phoneRow());
+  f.setOpen('req-p1');
+  const r = await f.cross.startFromPhone('c', 'req-p1', 'doc1');
+  assert.deepEqual(r.thread, { id: 'new-there', runnerId: 'mini1', runnerName: 'mac-mini' });
+  assert.equal(f.log[0], 'decide req-p1 claimed');
+  assert.match(f.log[1]!, /^there mini1 /);
+  assert.equal(f.log[2], 'decide req-p1 allowed mini1/new-there');
+  assert.equal(JSON.parse(f.log[1]!.slice('there mini1 '.length)).text, askedHeader({ threadId: 'c', runnerName: 'Cloud box' }) + 'x');
+  assert.equal(f.rows.get('req-p1')!.state, 'allowed');
+  assert.match(f.log.at(-1)!, /respond c req-p1 allow/);
+});
+
+test('from the phone: a request naming this Mac starts here', async () => {
+  const f = fake({ owner: true, phoneStarts: true });
+  f.rows.set('req-p1', phoneRow({ target: 'main' }));
+  f.setOpen('req-p1');
+  const r = await f.cross.startFromPhone('c', 'req-p1', 'doc1');
+  assert.deepEqual(r.thread, { id: 'new-here', runnerId: 'laptop', runnerName: 'Laptop' });
+  assert.ok(f.log.some((l) => l.startsWith('here ')));
+});
+
+test('from the phone: nothing starts with the experiment off, on a runner key, or for another row than the phone showed', async () => {
+  const off = fake({ owner: true });
+  off.rows.set('req-p1', phoneRow());
+  off.setOpen('req-p1');
+  await assert.rejects(off.cross.startFromPhone('c', 'req-p1', 'doc1'), /Starting requests from the phone is off on the main Mac/);
+  const key = fake({ owner: false, phoneStarts: true });
+  await assert.rejects(key.cross.startFromPhone('c', 'req-p1', 'doc1'), /Only the main Mac/);
+  const f = fake({ owner: true, phoneStarts: true });
+  f.rows.set('req-p1', phoneRow({ docId: 'doc2' }));
+  f.setOpen('req-p1');
+  await assert.rejects(f.cross.startFromPhone('c', 'req-p1', 'doc1'), /changed since the phone showed it/);
+  assert.deepEqual([...off.log, ...f.log], []);
+});
+
+test('from the phone: a machine this Mac does not know is refused, never started here instead', async () => {
+  const f = fake({ owner: true, phoneStarts: true });
+  f.rows.set('req-p1', phoneRow({ target: 'no-such-mac' }));
+  f.setOpen('req-p1');
+  await assert.rejects(f.cross.startFromPhone('c', 'req-p1', 'doc1'), /No runner called no-such-mac/);
+  assert.deepEqual(f.log, []);
+  assert.equal(f.rows.get('req-p1')!.state, 'pending');
+});
+
+test('from the phone: a folder this Mac would only reach by a guess is refused, never started somewhere the phone did not show', MAC_FOLDERS, async () => {
+  const f = fake({ owner: true, phoneStarts: true });
+  // The filed home is another Mac's: the card on the Mac would show the folder under this home, the phone showed the filed one.
+  f.dirs.add(`${HOME}/x`);
+  f.rows.set('req-p1', phoneRow({ target: 'main', cwd: '/Users/laptop/x' }));
+  f.setOpen('req-p1');
+  await assert.rejects(f.cross.startFromPhone('c', 'req-p1', 'doc1'), (e: Error) => e.message === "The folder the main Mac would start in isn't the folder the phone showed (/Users/laptop/x). Answer it on the Mac, where the card shows where it would start.");
+  // The same swap for a Linux home, and for a path with a trailing slash that still resolves elsewhere.
+  const lin = fake({ owner: true, phoneStarts: true });
+  lin.dirs.add(`${HOME}/x`);
+  lin.rows.set('req-p1', phoneRow({ target: 'main', cwd: '/home/laptop/x/' }));
+  lin.setOpen('req-p1');
+  await assert.rejects(lin.cross.startFromPhone('c', 'req-p1', 'doc1'), /isn't the folder the phone showed/);
+  assert.deepEqual(lin.log, []);
+  // Nothing claimed, started or answered: it stays pending for the Mac's card.
+  assert.deepEqual(f.log, []);
+  assert.equal(f.rows.get('req-p1')!.state, 'pending');
+  // A folder that is here exactly as named starts, in that folder.
+  const g = fake({ owner: true, phoneStarts: true });
+  g.rows.set('req-p1', phoneRow({ target: 'main', cwd: '/opt/work' }));
+  g.setOpen('req-p1');
+  await g.cross.startFromPhone('c', 'req-p1', 'doc1');
+  assert.match(g.log.find((l) => l.startsWith('here '))!, /"cwd":"\/opt\/work"/);
+  // One for another machine isn't resolved here, so the folder is its own.
+  const h = fake({ owner: true, phoneStarts: true });
+  h.rows.set('req-p1', phoneRow({ cwd: '/Users/laptop/x' }));
+  h.setOpen('req-p1');
+  await h.cross.startFromPhone('c', 'req-p1', 'doc1');
+  assert.match(h.log.find((l) => l.startsWith('there '))!, /"cwd":"\/Users\/laptop\/x"/);
+});
+
+test("from the phone: a folder that isn't here declines the card with why, as Start it does", MAC_FOLDERS, async () => {
+  const f = fake({ owner: true, phoneStarts: true });
+  f.rows.set('req-p1', phoneRow({ target: 'main', cwd: '/nowhere/project' }));
+  f.setOpen('req-p1');
+  await assert.rejects(f.cross.startFromPhone('c', 'req-p1', 'doc1'), /isn't a folder on this Mac/);
+  assert.ok(f.log.some((l) => l.startsWith('respond c req-p1 deny')));
+  assert.equal(f.rows.get('req-p1')!.state, 'denied');
+});
+
+test('from the phone: a request filed with an empty mode starts with full access too', async () => {
+  const f = fake({ owner: true, phoneStarts: true });
+  f.rows.set('req-p1', phoneRow({ permissionMode: '' as never }));
+  f.setOpen('req-p1');
+  await f.cross.startFromPhone('c', 'req-p1', 'doc1');
+  assert.equal(JSON.parse(f.log.find((l) => l.startsWith('there '))!.slice('there mini1 '.length)).permissionMode, 'full');
+});
+
+// The phone's card says "Full access (none asked for)" for a request with no
+// mode, and the destination's own default (Ask, Auto) would otherwise apply
+// when the thread is made, so the phone's start binds Full access explicitly.
+test('from the phone: a request with no mode starts with full access, and one with a mode keeps it', async () => {
+  const f = fake({ owner: true, phoneStarts: true });
+  f.rows.set('req-p1', phoneRow({ target: 'main' }));
+  f.setOpen('req-p1');
+  await f.cross.startFromPhone('c', 'req-p1', 'doc1');
+  assert.equal(JSON.parse(f.log.find((l) => l.startsWith('here '))!.slice('here '.length)).permissionMode, 'full');
+  const g = fake({ owner: true, phoneStarts: true });
+  g.rows.set('req-p1', phoneRow());
+  g.setOpen('req-p1');
+  await g.cross.startFromPhone('c', 'req-p1', 'doc1');
+  assert.equal(JSON.parse(g.log.find((l) => l.startsWith('there '))!.slice('there mini1 '.length)).permissionMode, 'full');
+  const h = fake({ owner: true, phoneStarts: true });
+  h.rows.set('req-p1', phoneRow({ permissionMode: 'auto' }));
+  h.setOpen('req-p1');
+  await h.cross.startFromPhone('c', 'req-p1', 'doc1');
+  assert.equal(JSON.parse(h.log.find((l) => l.startsWith('there '))!.slice('there mini1 '.length)).permissionMode, 'auto');
+  // The Mac's own card is as it was: no mode filed, none sent, so the destination's default applies.
+  const m = fake({ owner: true });
+  m.rows.set('req-p1', phoneRow({ target: 'main' }));
+  m.setOpen('req-p1');
+  await m.cross.answer('c', 'req-p1', true, undefined, (await m.cross.get('c', 'req-p1')).fingerprint);
+  assert.equal('permissionMode' in JSON.parse(m.log.find((l) => l.startsWith('here '))!.slice('here '.length)), false);
+});
+
+test('from the phone: a folder named with ~ or a trailing slash is the folder it names, and starts there', MAC_FOLDERS, async () => {
+  for (const [cwd, started] of [['~/code/threadbear', `${HOME}/code/threadbear`], ['~', HOME], ['/opt/work/', '/opt/work'], [`${HOME}/code/threadbear`, `${HOME}/code/threadbear`]] as const) {
+    const f = fake({ owner: true, phoneStarts: true });
+    f.rows.set('req-p1', phoneRow({ target: 'main', cwd }));
+    f.setOpen('req-p1');
+    await f.cross.startFromPhone('c', 'req-p1', 'doc1');
+    assert.equal(JSON.parse(f.log.find((l) => l.startsWith('here '))!.slice('here '.length)).cwd, started, cwd);
+  }
+  // ~/x with no such folder under this home is the decline path, not this refusal.
+  const g = fake({ owner: true, phoneStarts: true });
+  g.rows.set('req-p1', phoneRow({ target: 'main', cwd: '~/code/nowhere' }));
+  g.setOpen('req-p1');
+  await assert.rejects(g.cross.startFromPhone('c', 'req-p1', 'doc1'), /isn't a folder on this Mac/);
 });

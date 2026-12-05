@@ -5,6 +5,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.produceState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mikerosoft.threadbear.android.ThreadViewModel
+import com.mikerosoft.threadbear.kit.StartRequest
+import com.mikerosoft.threadbear.kit.StartRequestRead
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -199,6 +206,89 @@ fun ApprovalCard(card: PendingApproval.Approval, tapped: String?, respond: (Appr
                     spinning = tapped == option.wire,
                     enabled = tapped == null,
                 )
+            }
+        }
+    }
+}
+
+/**
+ * A card asking to start a thread on another Mac. Drawn from the filed request
+ * (phone:startRequest), never from the card's title. A card the phone can't
+ * start (an older backend, the backend said no) is the plain approval card as
+ * before; one whose request couldn't be read says so, with Try again and Don't.
+ */
+@Composable
+fun StartRequestCard(vm: ThreadViewModel, card: PendingApproval.Approval, tapped: String?) {
+    val api by vm.apiVersions.collectAsStateWithLifecycle()
+    var attempt by remember(card.id) { mutableStateOf(0) }
+    var retrying by remember(card.id) { mutableStateOf(false) }
+    // null while the read is on its way. The read is one-shot, not live: a key
+    // change (card, API version, Try again) clears the old answer and reads again.
+    val read by produceState<StartRequestRead?>(null, card.id, api, attempt) {
+        value = null
+        val got = vm.startRequest(card.id)
+        retrying = false
+        value = got
+    }
+    val started by vm.startedCards.collectAsStateWithLifecycle()
+    if (read == StartRequestRead.Unreadable) {
+        val signals = LocalSignals.current
+        CardFrame(signals.needsYou) {
+            Text("Couldn't read this request.", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Pill("Don't", { vm.respond(card.id, ApprovalOption.DENY) }, Modifier.weight(1f), tint = signals.failed, spinning = tapped == ApprovalOption.DENY.wire, enabled = tapped == null && !retrying)
+                Pill("Try again", { retrying = true; attempt += 1 }, Modifier.weight(1f), filled = true, spinning = retrying, enabled = tapped == null && !retrying)
+            }
+        }
+        return
+    }
+    // null is the first read still on its way: a neutral frame, so the plain
+    // card doesn't flash before the start card. NotStartable is the backend's no.
+    val r = when (val got = read) {
+        null -> {
+            CardFrame(LocalSignals.current.needsYou) {
+                Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 1.5.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Pill("Don't", { vm.respond(card.id, ApprovalOption.DENY) }, Modifier.fillMaxWidth(), tint = LocalSignals.current.failed, spinning = tapped == ApprovalOption.DENY.wire, enabled = tapped == null)
+            }
+            return
+        }
+        is StartRequestRead.Startable -> got.request
+        StartRequestRead.NotStartable, StartRequestRead.Unreadable -> {
+            ApprovalCard(card, tapped) { vm.respond(card.id, it) }
+            return
+        }
+    }
+    val colors = MaterialTheme.colorScheme
+    val signals = LocalSignals.current
+    CardFrame(signals.needsYou) {
+        Text("Start a thread on ${r.target}?", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Asked by ${r.asking} (thread ${r.threadId})", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+        )
+        val details = listOfNotNull(
+            r.cwd?.let { "Folder" to it }, "Permission mode" to r.permissionLine, r.model?.let { "Model" to it }, r.effort?.let { "Effort" to it },
+        )
+        for ((label, value) in details) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(label, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                Text(value, style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono))
+            }
+        }
+        // The whole brief: Start it starts with all of it, so it scrolls rather than being cut short.
+        Text(
+            r.text, style = MaterialTheme.typography.bodySmall.copy(fontFamily = Mono),
+            modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(RoundedCornerShape(10.dp))
+                .background(colors.surfaceContainerHighest).verticalScroll(rememberScrollState()).padding(10.dp),
+        )
+        val done = started[card.id]
+        if (done != null) {
+            Text(done, style = MaterialTheme.typography.titleSmall)
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Pill("Don't", { vm.respond(card.id, ApprovalOption.DENY) }, Modifier.weight(1f), tint = signals.failed, spinning = tapped == ApprovalOption.DENY.wire, enabled = tapped == null)
+                Pill("Start it", { vm.startNow(card.id, r) }, Modifier.weight(1f), filled = true, spinning = tapped == "start", enabled = tapped == null)
             }
         }
     }

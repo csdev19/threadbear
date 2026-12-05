@@ -81,6 +81,7 @@ import com.mikerosoft.threadbear.kit.Hibernate
 import com.mikerosoft.threadbear.kit.LabReviewText
 import com.mikerosoft.threadbear.kit.MessageImage
 import com.mikerosoft.threadbear.kit.PendingApproval
+import com.mikerosoft.threadbear.kit.StartRequest
 import com.mikerosoft.threadbear.kit.PhoneMessage
 import com.mikerosoft.threadbear.kit.PhoneSection
 import com.mikerosoft.threadbear.kit.PhoneThread
@@ -608,6 +609,7 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
     fun ticked() = tickedFor.second.takeIf { tickedFor.first == doneCard } ?: emptySet()
     when {
         pending is PendingApproval.Approval && plan != null -> PlanApprovalCard(pending, plan, tapped(pending.id)) { vm.respond(pending.id, it) }
+        pending is PendingApproval.Approval && pending.name == StartRequest.CARD_NAME -> StartRequestCard(vm, pending, tapped(pending.id))
         pending is PendingApproval.Approval -> ApprovalCard(pending, tapped(pending.id)) { vm.respond(pending.id, it) }
         // Keyed by the card (CardDrafts); it stays up while its answer goes.
         pending is PendingApproval.Questions -> androidx.compose.runtime.key(pending.id) {

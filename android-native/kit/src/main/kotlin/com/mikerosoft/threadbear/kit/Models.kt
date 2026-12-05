@@ -621,6 +621,8 @@ object BackendApi {
     const val STARRED_MODELS = 116
     /** From 118 cross-device user preferences sync through Convex (`phone:userPrefs`, `phone:setUserPrefs`). */
     const val USER_PREFS = 118
+    /** From 129 a start request another Mac filed can be started from the phone (phone:startRequest). */
+    const val START_REQUESTS = 129
 }
 
 /** Synced model-picker favourites (`phone:starredModels`, `phone:setStarredModels`, API 116). */
@@ -773,6 +775,8 @@ data class CommandStatus(
     val commands: List<SlashCommand>? = null,
     /** A designReviews command's answer (API 86), from the same `result`. */
     val designReviews: DesignReviewResult? = null,
+    /** A startRequestNow command's answer (API 129): the thread it started. */
+    val started: StartedThread? = null,
 ) {
     companion object {
         fun read(o: JsonObject) = CommandStatus(
@@ -790,6 +794,7 @@ data class CommandStatus(
                 runCatching { list.map { SlashCommand.read(it as JsonObject) }.distinctBy { it.name } }.getOrNull()
             },
             designReviews = DesignReviewResult.fromResult(o["result"]),
+            started = o.obj("result")?.let(StartedThread::read),
         )
     }
 }

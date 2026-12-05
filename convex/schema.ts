@@ -103,6 +103,21 @@ export const userPrefsSnapshot = v.object({
 export const usageResets = v.object({ available: v.number(), nextExpiresAt: v.optional(v.string()), readAt: v.optional(v.string()) });
 export const resetHint = v.object({ why: v.string(), available: v.number(), nextExpiresAt: v.optional(v.string()) });
 
+// A job: a template the owner wrote for something a runner key's Mac may ask
+// the main Mac to start on another Mac (docs/protocol/runners.md, "Jobs").
+// convex/jobRules.ts checks what these shapes can't (the characters, the
+// ranges); relay.ts setJobs is the only writer.
+export const jobFields = {
+  name: v.string(), // unique: a-z, 0-9 and -, at most 40
+  target: v.string(), // the runner's id, never its name
+  repos: v.array(v.string()), // "owner/name"
+  params: v.record(v.string(), v.union(v.literal('repo'), v.literal('branch'), v.literal('int'))),
+  // Required, no default: a start with no mode is Full access (relay.ts commandArgs).
+  mode: v.union(v.literal('ask'), v.literal('auto'), v.literal('plan'), v.literal('full')),
+  perHour: v.number(), // 1 to 60
+  brief: v.string(), // {param} placeholders, at most 4000 bytes
+};
+
 export const threadFields = {
   threadId: v.string(),
   runnerId: v.string(),
@@ -397,6 +412,10 @@ export const appSchema = defineSchema({
     // Its last heartbeat came with the owner key (docs/protocol/keys.md, "Runner
     // keys"), so it's the main Mac: a phone's new thread goes there first.
     byOwner: v.optional(v.boolean()),
+    // This runner starts a request from the phone (API 129, multiMacJobs on):
+    // from each heartbeat, so it goes when the experiment does. Read only on
+    // the main Mac's row, by phone:startRequest.
+    phoneStarts: v.optional(v.boolean()),
     // A thread's box on a virtual runner (docs/virtual-runners.md), not a
     // machine: hidden from the Runs-on menu and Settings' machine list. Set
     // when the box is made; a heartbeat keeps it.
@@ -614,6 +633,8 @@ export const appSchema = defineSchema({
     name: v.string(),
     createdAt: v.number(),
     revokedAt: v.optional(v.number()),
+    // The read tier (API 130, ADR 0002): set only by the owner, cleared by a revoke and a replacement.
+    reads: v.optional(v.boolean()),
   })
     .index('by_hash', ['keyHash'])
     .index('by_runnerId', ['runnerId'])
@@ -941,7 +962,7 @@ export const appSchema = defineSchema({
     // interrupt and call (API 44) come only from the main Mac's runner (relay.ts queueCommand).
     // save only from the backend, for a thread's box before it sleeps (boxService.ts askToSave).
     // quickAsk is legacy (retained so existing rows still validate on deploy).
-    kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands'), v.literal('designReviews'), v.literal('respondReview'), v.literal('save')),
+    kind: v.union(v.literal('send'), v.literal('respond'), v.literal('update'), v.literal('create'), v.literal('page'), v.literal('share'), v.literal('quickAsk'), v.literal('interrupt'), v.literal('call'), v.literal('schedule'), v.literal('picture'), v.literal('press'), v.literal('slashCommands'), v.literal('designReviews'), v.literal('respondReview'), v.literal('save'), v.literal('startRequest')),
     args: v.any(),
     state: v.union(v.literal('pending'), v.literal('taken'), v.literal('done'), v.literal('failed')),
     // The same, as its state machine has it (commandMachine.ts), which writes
@@ -1025,6 +1046,13 @@ export const appSchema = defineSchema({
     // The Machines page's counts and lists of moves in a state (viewer.ts).
     .index('by_move_state', ['moveState.kind']),
 
+  // The owner's named jobs (docs/protocol/runners.md, "Jobs"): written with the
+  // owner key only (relay:setJobs), read by the owner and runner keys.
+  jobs: defineTable({
+    ...jobFields,
+    updatedAt: v.number(),
+  }).index('by_name', ['name']),
+
   // A runner on a runner key asking for a new thread on another runner
   // (docs/protocol/runners.md, "Asking another runner"). It can't queue work there
   // itself, so it files the whole request here, where nothing can change it
@@ -1063,12 +1091,18 @@ export const appSchema = defineSchema({
     // The main Mac's runner's id for its claim (API 85): the same claim
     // asking again gets it, so a claim whose answer was lost can still start.
     claim: v.optional(v.string()),
+    // API 127: a request for a named job (jobs), with the values for its
+    // parameters. Then `text` is "": the brief is the job's.
+    job: v.optional(v.string()),
+    params: v.optional(v.record(v.string(), v.string())),
   })
     .index('by_requestId', ['requestId'])
+    .index('by_job', ['job', 'createdAt'])
     .index('by_runnerId', ['runnerId'])
     .index('by_runner_state', ['runnerId', 'state'])
     // The Machines page's counts and lists of requests in a state (viewer.ts).
-    .index('by_request_state', ['requestState.kind']),
+    // The job starter reads only the rows that name a job (`job` set sorts after ""); a read of it comes in job name order, then oldest first within a name.
+    .index('by_state_job', ['requestState.kind', 'job', 'createdAt']),
 
   // Full sync (API 52, docs/archive/full-convex.md step 4; sync.full in runner.json).
   // One row per tool call, under the seq of its one-line `messages` row, with

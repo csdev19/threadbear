@@ -1,4 +1,4 @@
-# 1. Desktop themes are a seed (background and accent per half), not a full palette
+# 3. Desktop themes are a seed (background and accent per half), not a full palette
 
 Status: accepted, 26 Nov 2026. Not implemented yet; the spec is
 [docs/specs/themes.md](../specs/themes.md).

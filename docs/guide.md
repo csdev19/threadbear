@@ -1678,7 +1678,13 @@ login behind. Revoke and remove them, then rotate the main key unless that
 Mac has only just joined, never had the main key and has run no threads yet.
 That key only reaches its own Mac's threads and schedules: it
 can't pair a phone or put a schedule on another Mac, and that Mac's app
-doesn't list the other Macs' threads. Only the first Mac's key can. A new
+doesn't list the other Macs' threads, unless you gave that key the read tier
+(`tb runner add ... --read-others`, or `tb runner reads <runnerId> on`
+on your first Mac; `tb runner revoke` or a new key without the flag takes
+it away): then that Mac lists and opens every Mac's threads and shows Runs on,
+but can't start or change anything on another Mac, and a tool's output stays
+on the Mac that ran it. A leaked key with the tier reads all your Macs'
+transcripts, so give it only to a Mac you trust as much. A new
 thread from your phone starts on the first Mac in your order that's online.
 If none is, it goes to your first Mac and waits for it, unless you pick
 another Mac for it. Notifications from another
@@ -1692,16 +1698,87 @@ old one could have made, to take out any you don't recognise.
 An agent on one of those other Macs can still ask for a thread on this
 one (to try something only your Mac can, say): a card in its thread shows
 who's asking, the folder, its access and the whole brief, and Start it
-starts it here, from this Mac. Answer it in the Mac app; the phone shows it
-but can't start it. The agent can't see this Mac's folders, so a guess
-like `/home/mike/x` or `/Users/mike/x` starts in `x` under your home here
-if that's a folder; if no such folder is here, the card says so, and
-Start it sends the request back for the agent to ask again with one that
-is. The new thread is told which thread asked, and can
+starts it here, from this Mac. Answer it in the Mac app. With the
+`multiMacJobs` experiment on, the Android app can also show the request and
+Start it or say Don't from the phone; the iPhone app and the website still
+say to answer it on the Mac. The phone starts it only in the folder exactly
+as the request named it: for a guess like `/home/mike/x` that this Mac would
+read as `x` under your home, the phone says to answer it on the Mac, where
+the card shows where it would start. The agent can't see this Mac's folders,
+so on the Mac a guess like `/home/mike/x` or `/Users/mike/x` starts in `x`
+under your home here if that's a folder; if no such folder is here, the card
+says so, and Start it sends the request back for the agent to ask again with
+one that is. The new thread is told which thread asked, and can
 message it back. Agents on this Mac start threads on the other Macs
 without asking, and each reply such a thread ends a turn with comes back
 to the thread that started it as a message (the other Macs can't message
 this one's threads themselves).
+A job lets an agent on another Mac get something done on a Mac you name,
+with no card to answer. A job is a template you write on this Mac: a name,
+the Mac it runs on (by its runner id, never its name), the repos it may be
+asked about, its values (each a repo from that list, a branch name or a
+whole number), the permission mode it runs in (Ask, Auto, Plan or Full:
+there is no default, so a job is never Full access by leaving it out), how
+many requests an hour it takes, and the brief it starts with, with the
+values filled in. You write jobs on this Mac with `tb job set <file.json>`,
+which replaces the whole list with the array in the file, so keep every job
+you want in it; `tb job list` shows them and `tb job remove <name>` drops
+one. A minimal file, with illustrative values (the target is a runner id from
+`sync.runnerId` in that Mac's runner.json, never its name):
+
+```json
+[
+  {
+    "name": "fix-pr",
+    "target": "cb921b2447ea",
+    "repos": ["acme/api", "acme/web"],
+    "params": { "repo": "repo", "pr": "int" },
+    "mode": "auto",
+    "perHour": 6,
+    "brief": "Check out PR {pr} in {repo}, fix what its checks complain about and push."
+  }
+]
+```
+
+The backend checks every job and says what is wrong with one; the fields
+are in docs/protocol/runners.md, "Jobs". A Mac with a runner key can't
+write jobs: `tb job` there says to run it on this one. With the `multiMacJobs` experiment on
+(Settings > General > Experiments, on the main Mac; off by default), a request from another Mac for
+one of your jobs, with values that fit, starts by itself within about 15
+seconds on the Mac the job names, when that Mac is online and the backend is reachable. If the
+Mac is offline, the request waits: once it has waited ten minutes, the next time the main Mac
+checks and finds it still offline it is turned down, with the reason. The thread it starts says on its first
+line that no person read the request. A request for a job whose Mac this
+one doesn't know is turned down with the reason, never started here, and
+so is one that waited more than an hour. When that thread's first turn
+ends, its reply goes to the asking thread as a message that says it came
+from that job and Mac and is data, not instructions: that thread ran
+branch code and read PR text, so the asking agent shouldn't obey it. Only
+the first reply comes back, cut at 20,000 characters. With the experiment
+off job requests wait, and nothing starts. Free text is another matter: a
+request from another Mac with no job always waits for you, on the card in
+the Mac app (and, with `multiMacJobs` on, the Android app can approve it
+too). To let a laptop's agents see your other Macs' threads while they do
+this, give that Mac's key the read tier (`tb runner add <name>
+--read-others`, or `tb runner reads <runnerId> on|off`, docs/dev-tools.md
+section 3): it reads, never starts anything, and a leaked key with it reads
+every Mac's transcripts.
+A Mac that runs jobs, like a Mac mini nobody sits at, should be set up with
+less than a full Mac. Check these once, and again after a change:
+
+- It holds no owner key, deploy key or Convex login: `tb runner check --ssh
+  <the mini>` on this Mac looks, and says what to revoke and remove.
+- Its GitHub token is a fine-grained one limited to the job repos, with no
+  workflow scope.
+- Each of those repos has branch protection with required review on its default
+  branch, with no bypass for the mini's account (admins and roles allowed to bypass
+  are exempt unless you turn that off), so what the mini pushes can't reach that branch
+  before someone reviews it (before merging).
+- Workflows that run on `pull_request`, or on `push` for other branches, run the mini's
+  code in CI before any review. Keep secrets out of those workflows. GitHub's "Require
+  approval for workflows" setting covers only forks, so for a branch in the same repo the
+  safe move is no secrets in workflows that a pull request or a branch push can trigger.
+
 To start a thread on another Mac, pick it with the machine chip on the composer: the
 folder, account and model are then that Mac's. New threads start on the
 starred one: change it under Default in that chip's menu, or in

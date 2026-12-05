@@ -133,7 +133,7 @@
       "count": 2
     },
     "mikecann-lint/no-filter-after-take": {
-      "count": 1
+      "count": 2
     }
   },
   "convex/requestMachine.ts": {
@@ -151,7 +151,7 @@
       "count": 11
     },
     "machines/no-optional-on-machine-tables": {
-      "count": 61
+      "count": 63
     },
     "mikecann-lint/status-on-state-machine": {
       "count": 2
@@ -175,7 +175,7 @@
   },
   "convex/sync.ts": {
     "@convex-dev/explicit-table-ids": {
-      "count": 110
+      "count": 109
     },
     "@convex-dev/no-collect-in-query": {
       "count": 15

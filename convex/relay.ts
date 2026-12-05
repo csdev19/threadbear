@@ -3,23 +3,26 @@
 // Mac's runner reads another runner's thread from its messages and threads
 // rows, and asks that runner to act on it with a `commands` row, as the
 // phone does. The Mac app talks only to its own runner; runners never talk
-// to each other. All owner only (runnerAccess.ts ACCESS): a runner key
-// can't read another runner's threads or queue work for it.
+// to each other. The reads (remoteTail, remoteMessages, remoteThread,
+// picturesAtSeqs) are the owner's, or a runner key's the owner gave `reads`;
+// everything that queues work or shows tool output is the owner's alone
+// (runnerAccess.ts ACCESS).
 //
 // Read rules (docs/convex-backend.md, "Read rules"): the live tail is a few rows, older pages
 // are read once and kept on the runner, a thread's row is one document, and
 // a command's state is one get by id.
-import { ConvexError, v } from 'convex/values';
+import { ConvexError, v, type Infer } from 'convex/values';
 import type { OrderedQuery } from 'convex/server';
 import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { DataModel, Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { checkRunnerId, forbidden, isSeq, MAX_SEQ, ownerFenced, pageLimit, runnerAuth, sha256, withoutCredentials } from './lib';
-import { docBytes, isThreadId, mayTouch, ownThreadOnly } from './runnerAccess';
+import { docBytes, isThreadId, mayTouch, ownThreadOnly, validRunnerId } from './runnerAccess';
 import { queued, request as requestMachine } from './machines';
 import { requestStateFrom } from './requestStates';
 import { steppingFor } from './stepping';
-import { messageButton, usagePool } from './schema';
+import { jobFields, messageButton, usagePool } from './schema';
+import { jobProblem, JOBS_MAX, paramsProblem, type JobDef } from './jobRules';
 import { deleteIfUnused, MAX_COMMAND_FILES, MAX_RUNNER_UPLOAD_BYTES, storageInUse } from './sync';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 
@@ -632,6 +635,8 @@ const PENDING_LIVE_MS = 2 * 60 * 60 * 1000;
 const REQUESTS_KEPT_MAX = 50;
 // Kept a week, for "what did the cloud ask for", then swept as the runner files more.
 const REQUEST_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+// A job's perHour counts the requests filed for it in this long, whatever their state.
+const JOB_WINDOW_MS = 60 * 60 * 1000;
 const REQUEST_ID = /^[A-Za-z0-9-]{8,64}$/;
 // The asking thread's id goes into the first line the main Mac's runner
 // writes on the new thread, so nothing but an id's characters (isThreadId).
@@ -646,6 +651,9 @@ const requestFields = {
   effort: v.optional(v.string()),
   permissionMode: v.optional(v.string()),
   why: v.optional(v.string()),
+  // API 127: a request for a named job (Jobs, below) with the values for its parameters.
+  job: v.optional(v.string()),
+  params: v.optional(v.record(v.string(), v.string())),
 };
 
 const requestOut = v.object({
@@ -679,7 +687,11 @@ export const fileRequest = mutation({
     if (caller.owner) throw new ConvexError({ kind: 'badArgs', message: "The main Mac's runner starts threads on other runners itself." });
     const bad = (why: string) => new ConvexError({ kind: 'badArgs', message: why });
     if (!REQUEST_ID.test(requestId)) throw bad('a request id is 8 to 64 letters, digits or dashes');
-    if (!request.text.trim()) throw bad('a new thread needs text');
+    // A job's brief is the job's: a request naming one carries no text of its own.
+    if (request.job === undefined) {
+      if (!request.text.trim()) throw bad('a new thread needs text');
+      if (request.params !== undefined) throw bad('params go with a job');
+    }
     if (docBytes(request.text) > REQUEST_TEXT_MAX) throw bad(`the brief is over ${REQUEST_TEXT_MAX} bytes`);
     for (const f of ['title', 'cwd', 'model', 'effort', 'permissionMode', 'why'] as const) {
       if (request[f] !== undefined && docBytes(request[f]) > REQUEST_FIELD_MAX) throw bad(`${f} is too long`);
@@ -691,6 +703,24 @@ export const fileRequest = mutation({
     if (!t || !mayTouch(caller, t.runnerId, threadId)) throw forbidden("ask for that: the thread isn't this runner's");
     if (await ctx.db.query('runnerRequests').withIndex('by_requestId', (q) => q.eq('requestId', requestId)).first()) throw bad('that request id is taken');
     const now = Date.now();
+    // A job request: the job is one the owner defined, the parameters fit it, and the
+    // asking Mac supplies nothing else (the job pins what it runs and how).
+    let jobRow: Doc<'jobs'> | null = null;
+    if (request.job !== undefined) {
+      jobRow = await ctx.db.query('jobs').withIndex('by_name', (q) => q.eq('name', request.job!)).first();
+      if (!jobRow) throw bad(`there is no job "${request.job.slice(0, 64)}"`);
+      if (request.text !== '') throw bad("a job request has no text: the brief is the job's");
+      for (const f of ['title', 'cwd', 'model', 'effort', 'permissionMode', 'why'] as const) {
+        if (request[f] !== undefined) throw bad(`a job request has no ${f}: the job decides it`);
+      }
+      if (target !== jobRow.target) throw bad("a job request names the job's own target");
+      const wrong = paramsProblem(jobRow, request.params ?? {});
+      if (wrong) throw bad(wrong);
+      // Every request for it in the last hour, whatever became of it. Those are never the
+      // ones made room for below, so filing others can't make this count go down.
+      const recent = await ctx.db.query('runnerRequests').withIndex('by_job', (q) => q.eq('job', jobRow!.name).gte('createdAt', now - JOB_WINDOW_MS)).take(jobRow.perHour);
+      if (recent.length >= jobRow.perHour) throw new ConvexError({ kind: 'tooMany', message: `The job "${jobRow.name}" takes at most ${jobRow.perHour} requests an hour` });
+    }
     // Oldest first: what's past a week goes, and then the oldest until
     // there's room, except one the main Mac is starting now.
     const rows = await ctx.db.query('runnerRequests').withIndex('by_runnerId', (q) => q.eq('runnerId', caller.runnerId)).take(REQUESTS_KEPT_MAX + 10);
@@ -699,6 +729,8 @@ export const fileRequest = mutation({
       const old = now - r.createdAt > REQUEST_KEEP_MS;
       if (!old && kept < REQUESTS_KEPT_MAX) break;
       if (!old && r.state === 'claimed') continue;
+      // A job request of the last hour still counts toward its job's cap, so it isn't made room for.
+      if (!old && r.job !== undefined && now - r.createdAt < JOB_WINDOW_MS) continue;
       // A box makes room among its own thread's requests only.
       if (!ownThreadOnly(caller, r.threadId)) continue;
       await ctx.db.delete(r._id);
@@ -731,7 +763,8 @@ export const runnerRequest = query({
 // request machine's (requestMachine.ts): it claims one before starting it
 // (so a retry, or another click, can't start a second), then marks it
 // allowed with where it started; it hands a claim back only when starting
-// failed here; it says no only to a pending one. Each `state` it asks for
+// failed here; it says no only to a pending one (or, for a job request with
+// `jobStart`, to a claimed one). Each `state` it asks for
 // is that machine's event.
 const EVENTS = { claimed: 'CLAIM', allowed: 'ALLOW', pending: 'HAND_BACK', denied: 'DENY' } as const;
 const CLAIM = /^[A-Za-z0-9_-]{8,64}$/;
@@ -751,13 +784,32 @@ export const decideRequest = mutation({
     // changes; any other claim of a claimed request is refused, as before.
     claim: v.optional(v.string()),
     confirmation: v.optional(v.id('commands')),
+    // API 128: the job starter's own calls (Jobs, "The job starter"). Only the
+    // owner key can decide a request, and only with this may it claim or allow
+    // one that names a job; a runner that never sends it can't.
+    jobStart: v.optional(v.boolean()),
   },
   returns: v.null(),
-  handler: async (ctx, { key, requestId, state, docId, result, claim, confirmation }) => {
+  handler: async (ctx, { key, requestId, state, docId, result, claim, confirmation, jobStart }) => {
     await runnerAuth(ctx, key, 'decideRequest');
     if (claim !== undefined && !CLAIM.test(claim)) throw new ConvexError({ kind: 'badArgs', message: 'claim must be 8 to 64 letters, digits, - or _' });
     const r = await ctx.db.query('runnerRequests').withIndex('by_requestId', (q) => q.eq('requestId', requestId)).first();
     if (!r || String(r._id) !== docId) throw new ConvexError({ kind: 'notFound', message: 'no such request' });
+    // Nothing but the job starter may start a job request: the previous runner
+    // release's card path ignores `job` and would start an empty thread with
+    // no permission mode (Full access). It claims before it creates anything,
+    // so the claim is where this refuses; it never sends `jobStart`. Handing
+    // back and denying stay open.
+    if (jobStart && r.job === undefined) throw new ConvexError({ kind: 'badArgs', message: 'jobStart is for a request that names a job' });
+    if (r.job !== undefined && (state === 'claimed' || state === 'allowed')) {
+      if (!jobStart) throw new ConvexError({ kind: 'badArgs', message: 'a job request is started by the job starter, not from a card' });
+      // Where it started is the job's own target, whatever the starter says.
+      if (state === 'allowed' && result?.runnerId !== r.target) throw new ConvexError({ kind: 'badArgs', message: "a job request starts at the job's own target" });
+    }
+    // A job request the starter can't finish is denied straight from claimed
+    // (never handed back first: a crash between the two would let the next
+    // starter start it again). A plain request keeps its moves.
+    if (state === 'denied' && r.state === 'claimed' && !(jobStart && r.job !== undefined)) throw new ConvexError({ kind: 'badArgs', message: `that request is ${r.state}` });
     if (state === 'claimed') {
       const c = confirmation === undefined ? null : await ctx.db.get('commands', confirmation);
       const params = c?.args?.params as { approvalId?: unknown; docId?: unknown; claim?: unknown; release?: unknown } | undefined;
@@ -781,6 +833,50 @@ export const decideRequest = mutation({
     if (r2.status !== 'done') throw new ConvexError({ kind: 'badArgs', message: `that request is ${r.state}` });
     if (state === 'pending' && r.closeWhenHandedBack) await requestMachine.send(ctx, r._id, { type: 'CLOSE' });
     return null;
+  },
+});
+
+/** What the job starter reads of a pending job request. */
+const jobRequestOut = v.object({
+  docId: v.string(),
+  requestId: v.string(),
+  runnerId: v.string(),
+  runnerName: v.string(),
+  threadId: v.string(),
+  job: v.string(),
+  params: v.record(v.string(), v.string()),
+  target: v.string(),
+  createdAt: v.number(),
+  state: v.union(v.literal('pending'), v.literal('claimed')),
+});
+const JOB_REQUESTS_MAX = 20;
+// A claim older than this is one its starter stopped holding: it claimed, then
+// stopped before it answered, and nothing else will ever finish it.
+const JOB_CLAIM_STALE_MS = 10 * 60_000;
+// The rows read of each state: only rows that name a job (by_state_job), so
+// old unanswered free-text requests, which stay pending up to a week, never crowd them out.
+const JOB_REQUESTS_READ = 100;
+
+/**
+ * The pending requests that name a job, for the main Mac's job starter (owner only).
+ * The 100 read come in job-name order (the index's), and are sorted oldest first after reading; the first 20 are returned.
+ * With them, a claimed one left more than 10 minutes: a starter that stopped
+ * between its claim and its answer, which the next one denies straight from claimed.
+ */
+export const pendingJobRequests = query({
+  args: { key: v.string() },
+  returns: v.array(jobRequestOut),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'pendingJobRequests');
+    const pending = await ctx.db.query('runnerRequests').withIndex('by_state_job', (q) => q.eq('requestState.kind', 'pending').gt('job', '')).take(JOB_REQUESTS_READ);
+    const claimed = await ctx.db.query('runnerRequests').withIndex('by_state_job', (q) => q.eq('requestState.kind', 'claimed').gt('job', '')).take(JOB_REQUESTS_READ);
+    const stale = claimed.filter((x) => Date.now() - (x.decidedAt ?? x.createdAt) > JOB_CLAIM_STALE_MS);
+    const out: Infer<typeof jobRequestOut>[] = [];
+    const rows = [...pending.map((r) => ({ r, state: 'pending' as const })), ...stale.map((r) => ({ r, state: 'claimed' as const }))];
+    for (const { r, state } of rows.filter((x) => x.r.job !== undefined).sort((a, b) => a.r.createdAt - b.r.createdAt || a.r._creationTime - b.r._creationTime).slice(0, JOB_REQUESTS_MAX)) {
+      out.push({ docId: String(r._id), requestId: r.requestId, runnerId: r.runnerId, runnerName: await runnerNameOf(ctx, r.runnerId), threadId: r.threadId, job: r.job!, params: r.params ?? {}, target: r.target, createdAt: r.createdAt, state });
+    }
+    return out;
   },
 });
 
@@ -812,7 +908,6 @@ export const closeAfterConfirmation = internalMutation({
   handler: async (ctx, { docId }) => {
     const r = await ctx.db.get('runnerRequests', docId);
     if (r) await closePendingRequest(ctx, r);
-    return null;
   },
 });
 
@@ -822,13 +917,57 @@ async function closePendingRequest(ctx: MutationCtx, r: Doc<'runnerRequests'>): 
   else await requestMachine.send(ctx, r._id, { type: 'CLOSE' });
 }
 
+// ------------------------------------------------------------ jobs
+// Named jobs (docs/protocol/runners.md, "Jobs"): templates the owner defines
+// for what a runner key's Mac may ask the main Mac to start elsewhere. Only the
+// owner key writes them, so a Mac that can be steered by injected text
+// can't change what runs without a card; a runner key reads them to show and
+// ask for one. Nothing in a job is secret (a runner id, repo names, parameter
+// kinds, a brief template). A box key does neither.
+
+const jobOut = v.object({ ...jobFields, updatedAt: v.number() });
+
+/** Replaces the whole list of jobs. Every job is checked first, so a bad one changes nothing. */
+export const setJobs = mutation({
+  args: { key: v.string(), jobs: v.array(v.object(jobFields)) },
+  returns: v.null(),
+  handler: async (ctx, { key, jobs }) => {
+    await runnerAuth(ctx, key, 'setJobs');
+    const bad = (why: string) => new ConvexError({ kind: 'badArgs', message: why });
+    if (jobs.length > JOBS_MAX) throw bad(`at most ${JOBS_MAX} jobs`);
+    const names = new Set<string>();
+    for (const j of jobs) {
+      const wrong = jobProblem(j as JobDef, validRunnerId);
+      if (wrong) throw bad(wrong);
+      if (names.has(j.name)) throw bad(`two jobs are named "${j.name}"`);
+      names.add(j.name);
+    }
+    for (const old of await ctx.db.query('jobs').take(JOBS_MAX + 10)) await ctx.db.delete('jobs', old._id);
+    const now = Date.now();
+    for (const j of jobs) await ctx.db.insert('jobs', { ...j, updatedAt: now });
+    return null;
+  },
+});
+
+/** The jobs, by name: for the owner and for a runner key (not a box's). */
+export const jobsList = query({
+  args: { key: v.string() },
+  returns: v.array(jobOut),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'jobsList');
+    const rows = await ctx.db.query('jobs').withIndex('by_name').take(JOBS_MAX + 10);
+    return rows.map(({ _id, _creationTime, ...j }) => j);
+  },
+});
+
 // While the deploy's stepping stone has the machine off (stepping.ts), the
 // main Mac's answer and the asking runner's close go through the way they
 // did before it: a thread already started whose `allowed` was refused would
 // otherwise leave its request claimed. The machine has never run on this
 // deployment then, so the old fields are the request's whole story; a row
 // the backfill has already reached gets its requestState again from them.
-const MOVES_BEFORE: Record<string, string[]> = { claimed: ['pending'], allowed: ['claimed'], pending: ['claimed'], denied: ['pending'] };
+// (A job request's claimed to denied is let through by decideRequest before this.)
+const MOVES_BEFORE: Record<string, string[]> = { claimed: ['pending'], allowed: ['claimed'], pending: ['claimed'], denied: ['pending', 'claimed'] };
 async function decideAsBefore(ctx: MutationCtx, r: Doc<'runnerRequests'>, state: 'claimed' | 'allowed' | 'pending' | 'denied', result: Doc<'runnerRequests'>['result'], claim: string | undefined): Promise<null> {
   if (state === 'claimed' && r.state === 'claimed' && claim !== undefined && r.claim === claim) return null;
   if (!MOVES_BEFORE[state]!.includes(r.state)) throw new ConvexError({ kind: 'badArgs', message: `that request is ${r.state}` });

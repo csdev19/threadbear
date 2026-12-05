@@ -251,6 +251,10 @@ export class ThreadIndex {
     takesOrder?: () => boolean;
     // Whether to watch the virtual runners (API 94, the experiment, the main key).
     takesServices?: () => boolean;
+    // Whether this runner's key may read other runners' threads: the owner
+    // key, or a runner key the backend said has the read tier (sync.ts
+    // mayReadOthers). Left out, the backend's refusal is the only gate.
+    mayRead?: () => boolean;
     // Whether a Mac app is connected to this runner. Only an app shows the
     // other runners' threads, so with none there's nothing to watch them
     // for. Left out, they're always watched.
@@ -288,6 +292,8 @@ export class ThreadIndex {
   private archivedWanted = false;
   // The backend said this runner's key can't read other runners' threads.
   private refused = false;
+  // The refusal is in the log already: a retry that is refused again stays quiet until rows are heard.
+  private refusalSaid = false;
   // Whether the list has had the backend's answer since the watch started
   // (or been refused), so the agent tools wait for it only until then.
   private answered = false;
@@ -309,7 +315,17 @@ export class ThreadIndex {
 
   /** Once a heartbeat says the backend has the table (API 12). */
   start(): void {
-    if (this.running) return;
+    if (this.running) {
+      // A heartbeat that says the key still reads, after the backend refused
+      // the watch (a grant cleared and given again between two heartbeats,
+      // so the cached word never changed): ask again. A stop for a refusal
+      // leaves the index restartable, not stuck.
+      if (this.refused && this.deps.mayRead?.()) {
+        this.refused = false;
+        if (!this.deps.appConnected || this.deps.appConnected()) this.watch();
+      }
+      return;
+    }
     this.running = true;
     this.full = true;
     const all = this.deps.host.list(['inbox', 'snoozed', 'archived']);
@@ -386,6 +402,11 @@ export class ThreadIndex {
 
   private watch(): void {
     if (this.unsubscribe || !this.deps.subscribe || this.refused) return;
+    // A key without the read tier is never going to be answered: no ask, and nothing to wait for.
+    if (this.deps.mayRead && !this.deps.mayRead()) {
+      this.answered = true;
+      return;
+    }
     // What was heard before may be old by now: the tools wait for this watch's answer.
     this.answered = false;
     const failed = (e: Error) => this.watchFailed(e);
@@ -501,10 +522,11 @@ export class ThreadIndex {
     );
   }
 
-  // Only the owner key reads other runners' threads (docs/protocol/keys.md,
-  // "Runner keys"): with a runner key the watch is off for good, said
-  // once, and this runner's app lists only its own threads. Writing this
-  // runner's own rows carries on.
+  // Only the owner key, or a runner key with the read tier, reads other
+  // runners' threads (docs/protocol/keys.md, "The read tier"): refused, the
+  // watch is off, said once, until the gate is refreshed (refresh), and this
+  // runner's app lists only its own threads. Writing this runner's own rows
+  // carries on.
   private watchFailed(e: Error): void {
     const refused = forbiddenText(e);
     if (!refused) {
@@ -514,13 +536,15 @@ export class ThreadIndex {
     // A refusal is authoritative: there are no accessible remote rows.
     // A transient error before the first answer is still an unready list.
     this.answered = true;
-    if (!this.refused) this.deps.log.info('not watching the other runners’ threads: this runner has a runner key, and only the main Mac’s key reads them', { error: refused });
+    if (!this.refusalSaid) this.deps.log.info('not watching the other runners’ threads: this runner has a runner key without the read tier, and only the main Mac’s key (or a key given --read-others) reads them', { error: refused });
+    this.refusalSaid = true;
     this.refused = true;
     this.unwatch();
   }
 
   private onRows(v: unknown, asked: { runnerId: string; since?: number }[]): void {
     this.answered = true;
+    this.refusalSaid = false;
     const got = Array.isArray(v) ? (v as SinceRow[]) : [];
     for (const a of asked) {
       const mine = got.filter((r) => r.runnerId === a.runnerId);
@@ -603,6 +627,22 @@ export class ThreadIndex {
 
   refresh(): void {
     if (!this.running) return;
+    // The read tier changed (the heartbeat says so): start the watch a refusal
+    // had stopped, or drop what a cleared key heard, so its app stops listing them.
+    if (this.deps.mayRead) {
+      if (this.deps.mayRead()) {
+        if (this.refused || !this.unsubscribe) {
+          this.refused = false;
+          if (!this.deps.appConnected || this.deps.appConnected()) this.watch();
+        }
+      } else if (this.unsubscribe || this.remote.runners.length || this.remote.threads.length) {
+        this.unwatch();
+        this.answered = true;
+        this.refused = false;
+        this.onRemote({ runners: [], threads: [] });
+        return;
+      }
+    }
     // Now able to watch only what changed: start the watch over that way.
     if (this.unsubscribe && !this.watchingSince && this.deps.takesSince?.()) {
       this.unwatch();

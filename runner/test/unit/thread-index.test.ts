@@ -692,3 +692,121 @@ test('INDEX_ROW_SHAPE preserves every populated sidebar field, and active rows h
   const withExtraNested = { ...active, startedBy: { ...active.startedBy!, futureField: 'v2' } } as IndexRow;
   assert.notEqual(writeKey(active).entry, writeKey(withExtraNested).entry);
 });
+
+test('mayRead: a runner key without the read tier never subscribes; granting it starts the watch and clearing it drops what was heard', async () => {
+  const h = makeHarness();
+  let may = false;
+  const subscribed: string[] = [];
+  let onUpdate: ((v: unknown) => void) | undefined;
+  let unsubscribed = 0;
+  const heard: RemoteThreads[] = [];
+  const index = new ThreadIndex({
+    post: async () => null,
+    subscribe: (fn, _args, update) => {
+      subscribed.push(fn);
+      onUpdate = update;
+      return () => void unsubscribed++;
+    },
+    key: 'tbr_k',
+    runnerId: 'r-laptop',
+    home: h.home,
+    host: h.runner,
+    publish: (n: Notification) => n.method === 'remoteThreads.updated' && heard.push(n.params),
+    clock: h.clock,
+    log: nullLogger,
+    mayRead: () => may,
+  });
+  index.start();
+  await tick();
+  assert.deepEqual(subscribed, [], 'no key with reads, no subscription (nothing refused either)');
+  assert.equal(index.heard(), true, 'nothing to wait for');
+  index.list();
+  assert.deepEqual(subscribed, []);
+
+  // The heartbeat says the key has reads: the watch starts, and waits for its answer.
+  may = true;
+  index.refresh();
+  assert.deepEqual(subscribed, ['sync:otherRunnersThreads']);
+  assert.equal(index.heard(), false);
+  onUpdate!({ runners: [{ runnerId: 'r-main', name: 'Main', lastSeenAt: Date.now() }], threads: [{ runnerId: 'r-main', threadId: 'T1', title: 'T', cwd: '/x', accountId: 'a', provider: 'claude', status: 'idle', needsYou: false, unread: false, preview: '', createdAt: '2026-11-26T00:00:00.000Z', lastActivityAt: '2026-11-26T00:00:00.000Z' }] });
+  assert.equal(index.current().threads.length, 1);
+
+  // Cleared: the watch goes, and the app hears the other Macs are gone.
+  may = false;
+  index.refresh();
+  assert.equal(unsubscribed, 1);
+  assert.deepEqual(index.current().threads, []);
+  assert.deepEqual(index.current().runners, []);
+  assert.deepEqual(heard.at(-1)!.threads, []);
+  assert.equal(index.heard(), true);
+  index.list();
+  assert.equal(subscribed.length, 1, 'not asked again');
+  index.stop();
+});
+
+test('mayRead: a refusal while the key says it may read is tried again once the gate is refreshed', async () => {
+  const h = makeHarness();
+  let subscriptions = 0;
+  const index = new ThreadIndex({
+    post: async () => null,
+    subscribe: (_fn, _args, _u, onError) => {
+      subscriptions++;
+      if (subscriptions === 1) queueMicrotask(() => onError(Object.assign(new Error('Server Error'), { data: { kind: 'forbidden', message: "This runner's key can't call otherRunnersThreads" } })));
+      return () => {};
+    },
+    key: 'tbr_k',
+    runnerId: 'r-laptop',
+    home: h.home,
+    host: h.runner,
+    publish: () => {},
+    clock: h.clock,
+    log: nullLogger,
+    mayRead: () => true,
+  });
+  index.start();
+  await tick();
+  assert.equal(subscriptions, 1);
+  index.list();
+  assert.equal(subscriptions, 1, 'a refusal holds');
+  // The grant came after the refusal (a backend that hadn't seen it yet).
+  index.refresh();
+  assert.equal(subscriptions, 2);
+  index.stop();
+});
+
+test('mayRead: a refusal while the key says it may read is tried again at the next start (the heartbeat that still says reads), and said once', async () => {
+  const h = makeHarness();
+  let subscriptions = 0;
+  const lines: string[] = [];
+  const index = new ThreadIndex({
+    post: async () => null,
+    subscribe: (_fn, _args, _u, onError) => {
+      subscriptions++;
+      // Cleared and granted again between two heartbeats: the backend refuses the first two asks.
+      if (subscriptions <= 2) queueMicrotask(() => onError(Object.assign(new Error('Server Error'), { data: { kind: 'forbidden', message: "This runner's key can't call otherRunnersThreads" } })));
+      return () => {};
+    },
+    key: 'tbr_k',
+    runnerId: 'r-laptop',
+    home: h.home,
+    host: h.runner,
+    publish: () => {},
+    clock: h.clock,
+    log: { ...nullLogger, info: (m: string) => void lines.push(m) },
+    mayRead: () => true,
+  });
+  index.start();
+  await tick();
+  assert.equal(subscriptions, 1);
+  // The next heartbeat says reads again: start() runs although the index is up, and asks again.
+  index.start();
+  assert.equal(subscriptions, 2, 'a refusal does not leave the index unable to restart');
+  await tick();
+  assert.equal(lines.filter((l) => l.startsWith('not watching the other runners')).length, 1, 'said once');
+  index.start();
+  assert.equal(subscriptions, 3);
+  await tick();
+  index.start();
+  assert.equal(subscriptions, 3, 'a watch that is up is left alone');
+  index.stop();
+});

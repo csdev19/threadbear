@@ -94,7 +94,7 @@ test('a tail past what is held asks for the gap; one that overlaps just merges',
 });
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
-type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
+type HarnessOpts = { readsOnly?: boolean; usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
 function harness(opts: HarnessOpts = {}) {
   const calls: Call[] = [];
   const subs = new Map<string, { args: Record<string, unknown>; onUpdate: (v: unknown) => void; closed: boolean }[]>();
@@ -161,6 +161,8 @@ function harness(opts: HarnessOpts = {}) {
     }),
     remote: () => remote,
     movingOf: (id) => moving.get(id),
+    // A runner key with the read tier reads but writes nothing (sync.ts mayReadOthers).
+    ...(opts.readsOnly ? { owner: () => false } : {}),
     // This runner's inbox: what the app's media.import made.
     readPicture: (file) => (file.startsWith('/inbox/') ? { bytes: Buffer.from(`bytes of ${file}`), mediaType: 'image/png' } : { skip: "it isn't in this runner's inbox" }),
     subscribed: (id) => subscribed.has(id),
@@ -436,6 +438,21 @@ test('sends, stops and changes go to the thread runner; settings that only work 
   assert.equal(h.calls.at(-1)!.args.kind, 'interrupt');
   assert.deepEqual(h.calls.at(-1)!.args.args, { by: 'agent' });
   await assert.rejects(h.relay.call(T, 'threads.update', { threadId: T, cwd: '/elsewhere' }), /isn't possible through Convex yet/);
+});
+
+test('sendTo queues a send to a runner id and thread id the sidebar index does not know, and says offline when it is', async () => {
+  const h = harness();
+  const send = h.relay.sendTo('mac-mini', 'not-in-the-index', 'hello');
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'taken' });
+  await send;
+  const q = h.calls.filter((c) => c.fn === 'relay:queueCommand').at(-1)!;
+  assert.equal(q.args.runnerId, 'mac-mini');
+  assert.equal(q.args.threadId, 'not-in-the-index');
+  assert.equal(q.args.kind, 'send');
+  assert.deepEqual(q.args.args, { text: 'hello' });
+  const off = harness({ online: false });
+  await assert.rejects(off.relay.sendTo('mac-mini', 'x', 'hi'), /offline/);
 });
 
 // 13 Nov: Continue now on for a Pixel thread at its limit was refused as
@@ -2082,4 +2099,68 @@ test('late remote mutation completions after forget or local adoption do not rec
   assert.equal(hLocal.published.length, pub4);
   local = false;
   assert.equal(hLocal.relay.overlay({ ...hLocal.remote, threads: [localOriginal] }).threads[0]!.accountId, localOriginal.accountId);
+});
+
+// The read tier (ADR 0002): a runner key that reads other Macs' threads may not
+// start or change anything there, and the refusal comes before the backend is asked.
+const READ_ONLY = /This Mac's key can read other Macs' threads but not start or change anything there\. Ask an agent here to use create_thread, which asks the main Mac\./;
+const writeCalls = (calls: Call[]) => calls.filter((c) => c.kind === 'mutation' || c.fn === 'relay:remoteAccounts' || c.fn === 'relay:remotePools' || c.fn === 'sync:remoteBody' || c.fn === 'relay:commandState');
+
+test('a reads-only runner key reads other Macs\' threads, and every write fails at once, before the backend', async () => {
+  const h = harness({ readsOnly: true });
+  const events = (await h.relay.call(T, 'threads.events', { threadId: T })) as { events: unknown[] };
+  assert.ok(events.events.length > 0, 'reads work');
+  const pic = { path: '/inbox/a.png' };
+  const writes: [string, () => Promise<unknown>][] = [
+    ['create', () => h.relay.create('mac-mini', { text: 'Start', permissionMode: 'ask' })],
+    ['create with pictures', () => h.relay.create('mac-mini', { text: 'Start', permissionMode: 'ask', images: [pic] })],
+    ['send', () => h.relay.call(T, 'threads.send', { threadId: T, text: 'hi' })],
+    ['send with pictures', () => h.relay.call(T, 'threads.send', { threadId: T, text: 'hi', images: [pic] })],
+    ['sendTo', () => h.relay.sendTo('mac-mini', T, 'hello')],
+    ['respond', () => h.relay.call(T, 'approvals.respond', { threadId: T, approvalId: 'ap9', decision: 'deny' })],
+    ['interrupt', () => h.relay.call(T, 'threads.interrupt', { threadId: T })],
+    ['archive', () => h.relay.call(T, 'threads.update', { threadId: T, archived: true })],
+    ['files.list', () => h.relay.listFolder('mac-mini', '/Users/b')],
+    ['year token', () => h.relay.yearToken('mac-mini', { accountId: 'claude-main' })],
+    ['move preview', () => h.relay.previewMove('mac-mini', { info: {} })],
+  ];
+  for (const [what, run] of writes) await assert.rejects(run(), READ_ONLY, what);
+  assert.deepEqual(writeCalls(h.calls), [], 'nothing reached the backend');
+  assert.equal(h.uploads.length, 0);
+});
+
+test('a reads-only runner key skips marking another Mac\'s thread seen: no backend call, no error', async () => {
+  const h = harness({ readsOnly: true });
+  const inner = h.relay as unknown as { command: (...a: unknown[]) => Promise<unknown> };
+  const real = inner.command.bind(h.relay);
+  let attempts = 0;
+  inner.command = (...a) => {
+    attempts++;
+    return real(...a);
+  };
+  const out = (await h.relay.call(T, 'threads.markSeen', { threadId: T })) as { thread: { unread?: boolean } };
+  assert.ok(out.thread, 'the summary still comes back');
+  assert.equal(attempts, 0, 'the command is not even tried');
+  assert.deepEqual(writeCalls(h.calls), [], 'nothing reached the backend');
+});
+
+test('a reads-only runner key shows a tool whose output stays on the main Mac as a note, and does not ask for it', async () => {
+  const h = harness({ readsOnly: true });
+  await h.relay.call(T, 'threads.events', { threadId: T });
+  assert.deepEqual(await h.relay.call(T, 'threads.heldBody', { threadId: T, seq: 5 }), { state: 'withheld' });
+  assert.equal(h.calls.filter((c) => c.fn === 'sync:remoteBody').length, 0);
+  const sub = (await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 })) as { events: { type: string; text?: string }[] };
+  const note = sub.events.find((e) => e.type === 'tool.result' && /reads other Macs' threads but not what their tools/.test(e.text ?? ''));
+  assert.ok(note, 'the tool row says why there is no output');
+  // The owner key still fetches it.
+  const owner = harness();
+  await owner.relay.call(T, 'threads.events', { threadId: T });
+  await owner.relay.call(T, 'threads.heldBody', { threadId: T, seq: 5 });
+  assert.equal(owner.calls.filter((c) => c.fn === 'sync:remoteBody').length, 1);
+});
+
+test('a reads-only runner key is told plainly that another Mac\'s logins are the main Mac\'s to read', async () => {
+  const h = harness({ readsOnly: true });
+  await assert.rejects(h.relay.logins('mac-mini'), /main Mac/);
+  assert.equal(h.calls.filter((c) => c.fn === 'relay:remoteAccounts' || c.fn === 'relay:remotePools').length, 0);
 });

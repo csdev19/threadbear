@@ -30,6 +30,7 @@ import type * as crons from "../crons.js";
 import type * as devices from "../devices.js";
 import type * as http from "../http.js";
 import type * as httpJson from "../httpJson.js";
+import type * as jobRules from "../jobRules.js";
 import type * as lib from "../lib.js";
 import type * as machines from "../machines.js";
 import type * as memorySync from "../memorySync.js";
@@ -97,6 +98,7 @@ declare const fullApi: ApiFromModules<{
   devices: typeof devices;
   http: typeof http;
   httpJson: typeof httpJson;
+  jobRules: typeof jobRules;
   lib: typeof lib;
   machines: typeof machines;
   memorySync: typeof memorySync;

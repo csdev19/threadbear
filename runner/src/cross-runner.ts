@@ -76,6 +76,9 @@ export type CrossRunnerDeps = {
   // A folder's real path (symlinks followed), or undefined for anything
   // that isn't a folder.
   realDir: (p: string) => string | undefined;
+  // The multiMacJobs experiment is on (read each time), which a start from
+  // the phone needs. Absent means off.
+  phoneStarts?: () => boolean;
 };
 
 const bad = (m: string) => new RpcError(ErrorCode.badParams, m);
@@ -87,7 +90,7 @@ const other = (m: string) => new RpcError(ErrorCode.other, m);
 // Both come from the asking runner (its thread's id, its name), so only
 // characters that can't end the line or the brackets get in.
 // The backend said no, and will again (not a dropped connection).
-function refused(e: unknown): boolean {
+export function refused(e: unknown): boolean {
   const kind = (e as { data?: { kind?: unknown } } | null)?.data?.kind;
   if (kind === 'badArgs' || kind === 'notFound' || kind === 'forbidden') return true;
   return /"kind"\s*:\s*"(badArgs|notFound|forbidden)"/.test(String((e as Error | null)?.message ?? ''));
@@ -144,6 +147,15 @@ export function folderHere(cwd: string, home: string, realDir: (p: string) => st
     if (realDir(exact)) return exact;
   }
   return underHome(asked, tilde, home, realDir);
+}
+
+// The folder a filed name is on this Mac, as named: `~` or `~/...` is this
+// Mac's home, any other name is just cleaned up (`..`, doubled and trailing
+// slashes). No other home is swapped in: that is what `folderHere` adds.
+function namedFolder(cwd: string, home: string): string {
+  const asked = cwd.trim();
+  const tilde = /^~(\/.*)?$/.exec(asked);
+  return tilde ? path.resolve(home, '.' + (tilde[1] ?? '')) : path.resolve(asked);
 }
 
 function underHome(asked: string, tilde: RegExpExecArray | null, home: string, realDir: (p: string) => string | undefined): string | undefined {
@@ -268,6 +280,45 @@ export class CrossRunner {
     return { request, ...(target ? { target } : {}), runners, fingerprint: fingerprint(row, place), ...missing };
   }
 
+  /**
+   * The phone's Start it (the `startRequest` command, convex/phone.ts
+   * startRequestNow): the same start as the Mac's Start it, but only with the
+   * experiment on, and only the row the phone showed. The fingerprint is
+   * computed here from the row as it is now, so what holds the start to what
+   * the phone showed is its `docId` (a row filed again under the id is another).
+   */
+  async startFromPhone(threadId: string, approvalId: string, docId: string): Promise<{ thread?: { id: string; runnerId: string; runnerName: string } }> {
+    if (!this.deps.phoneStarts?.()) throw other('Starting requests from the phone is off on the main Mac.');
+    this.mustOwn();
+    const { request, target, fingerprint: shown } = await this.get(threadId, approvalId);
+    if (request.docId !== docId) throw bad('That request has changed since the phone showed it.');
+    // A machine this Mac doesn't know: the Mac's own Start it starts it here
+    // (and its card says so), but a phone never saw that, so it stays unstarted.
+    if (!target) throw bad(`No runner called ${request.target}. Answer it on the Mac.`);
+    // Starting here, `get` has put the folder as read under this Mac's home in
+    // place of the filed one (a missing /Users/laptop/x becomes
+    // /Users/<this home>/x), which the phone never showed. The phone's Start it
+    // binds the folder as the phone showed it: the filed name, read on this
+    // Mac (`~` is this Mac's home, a link is followed, a trailing slash
+    // doesn't matter), must be the very folder it would start in. A name that
+    // reaches a folder only by swapping another home for this one is left for
+    // the Mac's card, which shows it. A folder that isn't here at all stays on
+    // the decline path in `answer`, which tells the thread why.
+    const filed = (await this.row(threadId, approvalId)).cwd;
+    if (target.self && filed) {
+      const place = this.place({ ...request, cwd: filed });
+      if (place && 'folder' in place) {
+        const named = this.deps.realDir(namedFolder(filed, this.deps.home()));
+        if (!named || named !== this.deps.realDir(place.folder)) {
+          throw bad(`The folder the main Mac would start in isn't the folder the phone showed (${filed}). Answer it on the Mac, where the card shows where it would start.`);
+        }
+      }
+    }
+    // The phone's card says Full access for a request that asked for no mode,
+    // so that is what this start binds, whatever the destination defaults to.
+    return this.answer(threadId, approvalId, true, target.id, shown, 'full');
+  }
+
   private place(row: RunnerRequestRow): Place | undefined {
     if (!row.cwd) return undefined;
     const folder = folderHere(row.cwd, this.deps.home(), this.deps.realDir);
@@ -275,8 +326,12 @@ export class CrossRunner {
     return folder && real ? { folder, real } : { missing: row.cwd };
   }
 
-  /** requests.answer, on the main Mac: start it (on `runnerId`, or the one it asked for) or say no. */
-  async answer(threadId: string, approvalId: string, allow: boolean, runnerId?: string, shown?: string): Promise<{ thread?: { id: string; runnerId: string; runnerName: string } }> {
+  /**
+   * requests.answer, on the main Mac: start it (on `runnerId`, or the one it asked for) or say no.
+   * `modeIfNone` is the permission mode a request that asked for none starts
+   * with; without it the destination's own default applies (the Mac's card).
+   */
+  async answer(threadId: string, approvalId: string, allow: boolean, runnerId?: string, shown?: string, modeIfNone?: string): Promise<{ thread?: { id: string; runnerId: string; runnerName: string } }> {
     const backend = this.mustOwn();
     // One answer to a request at a time, Start it or Don't, held from before
     // anything is read: two overlapping ones could each see a lost claim as
@@ -285,13 +340,13 @@ export class CrossRunner {
     if (this.starting.has(approvalId)) throw bad('That request is already being answered.');
     this.starting.add(approvalId);
     try {
-      return await this.answerNow(backend, threadId, approvalId, allow, runnerId, shown);
+      return await this.answerNow(backend, threadId, approvalId, allow, runnerId, shown, modeIfNone);
     } finally {
       this.starting.delete(approvalId);
     }
   }
 
-  private async answerNow(backend: ReturnType<CrossRunner['mustOwn']>, threadId: string, approvalId: string, allow: boolean, runnerId?: string, shown?: string): Promise<{ thread?: { id: string; runnerId: string; runnerName: string } }> {
+  private async answerNow(backend: ReturnType<CrossRunner['mustOwn']>, threadId: string, approvalId: string, allow: boolean, runnerId?: string, shown?: string, modeIfNone?: string): Promise<{ thread?: { id: string; runnerId: string; runnerName: string } }> {
     const row = await this.row(threadId, approvalId);
     // A claim of ours whose answer never came back (a dropped connection):
     // nothing was started under it, so Start it can carry on from there.
@@ -326,6 +381,19 @@ export class CrossRunner {
       }
       throw bad('That request has closed: its thread is no longer waiting for it.');
     }
+    // A job request has no text and no permission mode of its own: the job
+    // decides them. Until the job starter exists, a card must never start it
+    // (an empty thread with no mode is Full access), so it is denied.
+    if (allow && row.job !== undefined) {
+      const reason = 'Job requests are started by the job starter, not from a card.';
+      await this.deps.respondThere(threadId, approvalId, 'deny', reason);
+      if (reclaim) {
+        await handBack(ours);
+        this.lostClaims.delete(approvalId);
+      }
+      await backend.decideRequest({ requestId: approvalId, docId: row.docId, state: 'denied' }).catch(() => {});
+      throw bad(`${reason} Nothing was started.`);
+    }
     if (!allow) {
       // Our lost claim goes back first: only a pending request can be declined.
       if (reclaim) {
@@ -340,7 +408,8 @@ export class CrossRunner {
       if (!target) throw bad(`No runner called ${runnerId ?? row.target}. Pick one.`);
       // Said before claiming, so it can be tried again once that Mac is back.
       if (!target.self && target.online === false) throw other(`${target.name} is offline. Try again once it's back.`);
-      const { text, title, model, effort, permissionMode, why } = row;
+      const { text, title, model, effort, why } = row;
+      const permissionMode = modeIfNone ? row.permissionMode || modeIfNone : row.permissionMode;
       if (target.self && place && 'missing' in place) {
         if (reclaim) {
           await handBack(ours);
