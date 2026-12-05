@@ -86,9 +86,25 @@ function canonicalPath(named: string): string {
     ancestor = parent;
   }
 }
+// A folder on PATH holding a link into an account folder, such as Codex's
+// standalone install (~/.local/bin/codex -> ~/.codex/packages/...): a lookup
+// of a bare word there (a patch titled "Codex", on a case-insensitive disk)
+// lands in the account folder. Only the link is read, never where it points.
+function linksIntoAccounts(dir: string): boolean {
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+  return entries.some((entry) => {
+    if (!entry.isSymbolicLink()) return false;
+    try { return forbidden(path.resolve(dir, fs.readlinkSync(path.join(dir, entry.name)))); } catch { return false; }
+  });
+}
 // A thread inherits the installed release's bin directory. Probing every
 // PATH entry must not probe that release or accidentally invoke its tb.
-process.env.PATH = (process.env.PATH ?? '').split(path.delimiter).filter((p) => !p || (!forbidden(path.resolve(p)) && !forbidden(canonicalPath(path.resolve(p))))).join(path.delimiter);
+process.env.PATH = (process.env.PATH ?? '').split(path.delimiter).filter((p) => {
+  if (!p) return true;
+  const dir = canonicalPath(path.resolve(p));
+  return !forbidden(path.resolve(p)) && !forbidden(dir) && !linksIntoAccounts(dir);
+}).join(path.delimiter);
 
 // readlink and lstat read a link itself, not where it points, so only its
 // folder is resolved. A process lookup readlinks /proc/<pid>/fd/*, and the
